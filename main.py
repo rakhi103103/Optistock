@@ -57,3 +57,16 @@ pred = model.predict(test_f[FEATURES]).clip(min=0)
 # 10. compare the lazy rule with the model
 print("baseline  MAE:", baseline_mae, "WAPE:", baseline_wape)
 print("model     MAE:", mae(test_f["sales"], pred), "WAPE:", wape(test_f["sales"], pred))
+
+test_f = test_f.copy()
+test_f["pred"] = pred
+test_f["abs_error"] = (test_f["sales"] - test_f["pred"]).abs()
+by_family = test_f.groupby("family")[["abs_error", "sales"]].sum()
+by_family["model_wape"] = by_family["abs_error"] / by_family["sales"] * 100
+
+baseline_df["abs_error"] = (baseline_df["sales"] - baseline_df["baseline"]).abs()
+b = baseline_df.groupby("family")[["abs_error", "sales"]].sum()
+by_family["baseline_wape"] = b["abs_error"] / b["sales"] * 100
+
+print(by_family[["model_wape", "baseline_wape"]].sort_values("model_wape", ascending=False).head(10))
+print("families where the model wins:", (by_family["model_wape"] < by_family["baseline_wape"]).sum(), "of", len(by_family))
