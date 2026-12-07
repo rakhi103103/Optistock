@@ -70,3 +70,16 @@ by_family["baseline_wape"] = b["abs_error"] / b["sales"] * 100
 
 print(by_family[["model_wape", "baseline_wape"]].sort_values("model_wape", ascending=False).head(10))
 print("families where the model wins:", (by_family["model_wape"] < by_family["baseline_wape"]).sum(), "of", len(by_family))
+
+
+for fam in ["BOOKS", "BABY CARE", "HOME APPLIANCES"]:
+    t = test_f[test_f["family"] == fam]
+    b = baseline_df[baseline_df["family"] == fam]
+    print(fam, "| rows:", len(t), "| real total:", t["sales"].sum(),
+          "| model total:", t["pred"].sum(), "| baseline total:", b["baseline"].sum())
+    print("   average model guess per row:", t["pred"].mean(),
+          "| rows with real sales > 0:", (t["sales"] > 0).sum())
+
+total_err = by_family["abs_error"].sum()
+by_family["share_of_model_error"] = by_family["abs_error"] / total_err * 100
+print(by_family["share_of_model_error"].sort_values(ascending=False).head(10))
