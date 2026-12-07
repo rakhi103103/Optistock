@@ -130,3 +130,21 @@ bf["baseline_wape"] = bd["abs_error"] / bd["sales"] * 100
 print(bf[["model_wape", "baseline_wape"]].sort_values("model_wape", ascending=False).head(10))
 print("families where the model wins:", (bf["model_wape"] < bf["baseline_wape"]).sum(), "of", len(bf))
 print("BOOKS model total:", test_f[test_f["family"] == "BOOKS"]["pred"].sum())
+
+def apply_rule(df, p):
+    return np.where(df["roll_mean_28"] < 1, df["roll_mean_28"], p)
+
+# 1. does the rule help on the validation window?
+p_val = fit_predict(fit_part, val_part, "squared")
+p_val_rule = apply_rule(val_part, p_val)
+print("validation WAPE model:", wape(val_part["sales"], p_val), "| with slow-mover rule:", wape(val_part["sales"], p_val_rule))
+print("slow rows in validation:", int((val_part["roll_mean_28"] < 1).sum()))
+
+# 2. score the test window once
+test_f["pred_rule"] = apply_rule(test_f, test_f["pred"])
+print("TEST WAPE model:", wape(test_f["sales"], test_f["pred"]), "| with rule:", wape(test_f["sales"], test_f["pred_rule"]))
+test_f["abs_error_rule"] = (test_f["sales"] - test_f["pred_rule"]).abs()
+bf2 = test_f.groupby("family")[["abs_error_rule", "sales"]].sum()
+bf2["rule_wape"] = bf2["abs_error_rule"] / bf2["sales"] * 100
+print("families where model+rule beats the baseline:", (bf2["rule_wape"] < bf["baseline_wape"]).sum(), "of", len(bf2))
+print("BOOKS total with rule:", test_f[test_f["family"] == "BOOKS"]["pred_rule"].sum())
