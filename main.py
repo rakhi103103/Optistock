@@ -1,4 +1,5 @@
 import pandas as pd
+import numpy as np
 from sklearn.ensemble import HistGradientBoostingRegressor
 from src.data.clean import load_and_clean
 from src.features.build import add_calendar_features, add_history_features, add_holiday_flag
@@ -83,3 +84,49 @@ for fam in ["BOOKS", "BABY CARE", "HOME APPLIANCES"]:
 total_err = by_family["abs_error"].sum()
 by_family["share_of_model_error"] = by_family["abs_error"] / total_err * 100
 print(by_family["share_of_model_error"].sort_values(ascending=False).head(10))
+
+
+# numpy diagonsis
+
+def fit_predict(train_df, test_df, variant):
+    y = np.log1p(train_df["sales"]) if variant == "log1p" else train_df["sales"]
+    loss = "poisson" if variant == "poisson" else "squared_error"
+    m = HistGradientBoostingRegressor(loss=loss, max_iter=100, learning_rate=0.1,
+                                      categorical_features=["store_nbr", "family_code"], random_state=0)
+    m.fit(train_df[FEATURES], y)
+    p = m.predict(test_df[FEATURES])
+    if variant == "log1p":
+        p = np.expm1(p)
+    return p.clip(min=0)
+
+# validation window: 15 to 30 July
+val_start = "2017-07-15"
+fit_part = feat[feat["date"] < val_start]
+val_part = feat[(feat["date"] >= val_start) & (feat["date"] < test_start)]
+print("validation days:", val_part["date"].nunique(), "rows:", len(val_part))
+
+scores = {}
+for variant in ["squared", "log1p", "poisson"]:
+    p = fit_predict(fit_part, val_part, variant)
+    scores[variant] = wape(val_part["sales"], p)
+    print(variant, "validation MAE:", mae(val_part["sales"], p), "WAPE:", scores[variant])
+
+best = min(scores, key=scores.get)
+print("chosen variant:", best)
+
+# retrain on everything before the test window, score the test window once
+train_f = feat[feat["date"] < test_start]
+test_f = feat[feat["date"] >= test_start].copy()
+test_f["pred"] = fit_predict(train_f, test_f, best)
+print("TEST MAE:", mae(test_f["sales"], test_f["pred"]), "WAPE:", wape(test_f["sales"], test_f["pred"]))
+
+# per-family check again
+test_f["abs_error"] = (test_f["sales"] - test_f["pred"]).abs()
+baseline_df["abs_error"] = (baseline_df["sales"] - baseline_df["baseline"]).abs()
+bf = test_f.groupby("family")[["abs_error", "sales"]].sum()
+bf["model_wape"] = bf["abs_error"] / bf["sales"] * 100
+bd = baseline_df.groupby("family")[["abs_error", "sales"]].sum()
+bf["baseline_wape"] = bd["abs_error"] / bd["sales"] * 100
+print(bf[["model_wape", "baseline_wape"]].sort_values("model_wape", ascending=False).head(10))
+print("families where the model wins:", (bf["model_wape"] < bf["baseline_wape"]).sum(), "of", len(bf))
+print("BOOKS model total:", test_f[test_f["family"] == "BOOKS"]["pred"].sum())
