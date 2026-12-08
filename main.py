@@ -1,150 +1,160 @@
+import json
+import os
+from datetime import datetime, timezone
+
 import pandas as pd
-import numpy as np
-from sklearn.ensemble import HistGradientBoostingRegressor
-from src.data.clean import load_and_clean
-from src.features.build import add_calendar_features, add_history_features, add_holiday_flag
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+
 from src.forecasting.metrics import mae, wape
 
-data = load_and_clean("data/sample/train.csv")
-print("cleaned data:", data.shape)
+app = FastAPI(title="OptiStock API", version="0.1.0")
+app.add_middleware(CORSMiddleware,
+                   allow_origins=["http://localhost:5173", "http://localhost:3000"],
+                   allow_methods=["*"], allow_headers=["*"])
 
-# 1. split by time: the past is train, the last 16 days are test
-test_start = "2017-07-31"
-train_set = data[data["date"] < test_start]
-test_set = data[data["date"] >= test_start].copy()
-print("train:", train_set.shape, "test:", test_set.shape)
-
-# 2. the last known week (24 to 30 July)
-last_week = train_set[train_set["date"] >= "2017-07-24"].copy()
-
-# 3. weekday tags: each table gets them from its own date column
-last_week["weekday"] = last_week["date"].dt.day_of_week
-test_set["weekday"] = test_set["date"].dt.day_of_week
-
-# 4. lookup table: last week's sales, renamed as the guess
-lookup = last_week[["store_nbr", "family", "weekday", "sales"]].rename(columns={"sales": "baseline"})
-
-# 5. each test row fetches its matching guess (like VLOOKUP)
-baseline_df = pd.merge(test_set, lookup, on=["store_nbr", "family", "weekday"])
-print("rows:", len(baseline_df), "missing guesses:", baseline_df["baseline"].isnull().sum())
-
-# 6. how wrong is the lazy rule?
-baseline_mae = mae(baseline_df["sales"], baseline_df["baseline"])
-baseline_wape = wape(baseline_df["sales"], baseline_df["baseline"])
-print("baseline MAE:", baseline_mae)
-print("baseline WAPE:", baseline_wape)
-
-# 7. build the clues (features) on the whole cleaned table
-feat = add_calendar_features(data)
-feat = add_history_features(feat)
-feat = add_holiday_flag(feat, "data/sample/holidays_events.csv")
-feat["family_code"] = feat["family"].astype("category").cat.codes
-print("feature table:", feat.shape)
-print(feat.isnull().sum())
-
-FEATURES = ["store_nbr", "family_code", "weekday", "month", "day_of_month",
-"onpromotion", "is_national_holiday", "lag_21", "lag_28", "roll_mean_28"]
-
-# 8. same time split as before
-train_f = feat[feat["date"] < test_start]
-test_f = feat[feat["date"] >= test_start]
-
-# 9. learn from the past, then guess the 16 hidden days
-model = HistGradientBoostingRegressor(max_iter=100, learning_rate=0.1,
-categorical_features=["store_nbr", "family_code"], random_state=0)
-model.fit(train_f[FEATURES], train_f["sales"])
-pred = model.predict(test_f[FEATURES]).clip(min=0)
-
-# 10. compare the lazy rule with the model
-print("baseline  MAE:", baseline_mae, "WAPE:", baseline_wape)
-print("model     MAE:", mae(test_f["sales"], pred), "WAPE:", wape(test_f["sales"], pred))
-
-test_f = test_f.copy()
-test_f["pred"] = pred
-test_f["abs_error"] = (test_f["sales"] - test_f["pred"]).abs()
-by_family = test_f.groupby("family")[["abs_error", "sales"]].sum()
-by_family["model_wape"] = by_family["abs_error"] / by_family["sales"] * 100
-
-baseline_df["abs_error"] = (baseline_df["sales"] - baseline_df["baseline"]).abs()
-b = baseline_df.groupby("family")[["abs_error", "sales"]].sum()
-by_family["baseline_wape"] = b["abs_error"] / b["sales"] * 100
-
-print(by_family[["model_wape", "baseline_wape"]].sort_values("model_wape", ascending=False).head(10))
-print("families where the model wins:", (by_family["model_wape"] < by_family["baseline_wape"]).sum(), "of", len(by_family))
+# ---------- load the saved files once, when the server starts ----------
+FUTURE = pd.read_csv("data/processed/forecast_future.csv", parse_dates=["date"])
+BACKTEST = pd.read_csv("data/processed/backtest.csv", parse_dates=["date"])
+STORES = pd.read_csv("data/sample/stores.csv")
+with open("data/processed/metrics.json") as f:
+    METRICS = json.load(f)
+HOLIDAYS = pd.read_csv("data/sample/holidays_events.csv", parse_dates=["date"])
+HOLIDAYS = HOLIDAYS[(HOLIDAYS["locale"] == "National") & (~HOLIDAYS["transferred"])
+                    & (HOLIDAYS["type"].isin(["Holiday", "Transfer", "Additional", "Bridge"]))]
+GENERATED_AT = datetime.fromtimestamp(os.path.getmtime("data/processed/forecast_future.csv"),
+                                      tz=timezone.utc).isoformat()
+MAX_HORIZON = FUTURE["date"].nunique()   # we only forecast 16 days
 
 
-for fam in ["BOOKS", "BABY CARE", "HOME APPLIANCES"]:
-    t = test_f[test_f["family"] == fam]
-    b = baseline_df[baseline_df["family"] == fam]
-    print(fam, "| rows:", len(t), "| real total:", t["sales"].sum(),
-          "| model total:", t["pred"].sum(), "| baseline total:", b["baseline"].sum())
-    print("   average model guess per row:", t["pred"].mean(),
-          "| rows with real sales > 0:", (t["sales"] > 0).sum())
-
-total_err = by_family["abs_error"].sum()
-by_family["share_of_model_error"] = by_family["abs_error"] / total_err * 100
-print(by_family["share_of_model_error"].sort_values(ascending=False).head(10))
+# ---------- error format from the contract: error_code, message ----------
+def fail(status, code, message):
+    raise HTTPException(status_code=status, detail={"error_code": code, "message": message})
 
 
-# numpy diagonsis
+@app.exception_handler(HTTPException)
+async def http_error(request, exc):
+    body = exc.detail if isinstance(exc.detail, dict) else {"error_code": "ERROR", "message": str(exc.detail)}
+    return JSONResponse(status_code=exc.status_code, content=body)
 
-def fit_predict(train_df, test_df, variant):
-    y = np.log1p(train_df["sales"]) if variant == "log1p" else train_df["sales"]
-    loss = "poisson" if variant == "poisson" else "squared_error"
-    m = HistGradientBoostingRegressor(loss=loss, max_iter=100, learning_rate=0.1,
-                                      categorical_features=["store_nbr", "family_code"], random_state=0)
-    m.fit(train_df[FEATURES], y)
-    p = m.predict(test_df[FEATURES])
-    if variant == "log1p":
-        p = np.expm1(p)
-    return p.clip(min=0)
 
-# validation window: 15 to 30 July
-val_start = "2017-07-15"
-fit_part = feat[feat["date"] < val_start]
-val_part = feat[(feat["date"] >= val_start) & (feat["date"] < test_start)]
-print("validation days:", val_part["date"].nunique(), "rows:", len(val_part))
+@app.exception_handler(RequestValidationError)
+async def validation_error(request, exc):
+    errors = [{"field": str(e["loc"][-1]), "message": e["msg"]} for e in exc.errors()]
+    return JSONResponse(status_code=422, content={"error_code": "VALIDATION_ERROR",
+                        "message": "Some inputs are not valid.", "errors": errors})
 
-scores = {}
-for variant in ["squared", "log1p", "poisson"]:
-    p = fit_predict(fit_part, val_part, variant)
-    scores[variant] = wape(val_part["sales"], p)
-    print(variant, "validation MAE:", mae(val_part["sales"], p), "WAPE:", scores[variant])
 
-best = min(scores, key=scores.get)
-print("chosen variant:", best)
+# ---------- small helpers ----------
+def num(x):
+    """number or None (JSON cannot hold NaN)"""
+    return None if pd.isna(x) else float(x)
 
-# retrain on everything before the test window, score the test window once
-train_f = feat[feat["date"] < test_start]
-test_f = feat[feat["date"] >= test_start].copy()
-test_f["pred"] = fit_predict(train_f, test_f, best)
-print("TEST MAE:", mae(test_f["sales"], test_f["pred"]), "WAPE:", wape(test_f["sales"], test_f["pred"]))
 
-# per-family check again
-test_f["abs_error"] = (test_f["sales"] - test_f["pred"]).abs()
-baseline_df["abs_error"] = (baseline_df["sales"] - baseline_df["baseline"]).abs()
-bf = test_f.groupby("family")[["abs_error", "sales"]].sum()
-bf["model_wape"] = bf["abs_error"] / bf["sales"] * 100
-bd = baseline_df.groupby("family")[["abs_error", "sales"]].sum()
-bf["baseline_wape"] = bd["abs_error"] / bd["sales"] * 100
-print(bf[["model_wape", "baseline_wape"]].sort_values("model_wape", ascending=False).head(10))
-print("families where the model wins:", (bf["model_wape"] < bf["baseline_wape"]).sum(), "of", len(bf))
-print("BOOKS model total:", test_f[test_f["family"] == "BOOKS"]["pred"].sum())
+def day(d):
+    return d.strftime("%Y-%m-%d")
 
-def apply_rule(df, p):
-    return np.where(df["roll_mean_28"] < 1, df["roll_mean_28"], p)
 
-# 1. does the rule help on the validation window?
-p_val = fit_predict(fit_part, val_part, "squared")
-p_val_rule = apply_rule(val_part, p_val)
-print("validation WAPE model:", wape(val_part["sales"], p_val), "| with slow-mover rule:", wape(val_part["sales"], p_val_rule))
-print("slow rows in validation:", int((val_part["roll_mean_28"] < 1).sum()))
+def series_metrics(b):
+    actual_total = b["actual_sales"].sum()
+    return {
+        "mae": num(mae(b["actual_sales"], b["forecast_sales"])),
+        "wape": None if actual_total == 0 else num(wape(b["actual_sales"], b["forecast_sales"])),
+        "baseline_mae": num(mae(b["actual_sales"], b["baseline_sales"])),
+        "baseline_wape": None if actual_total == 0 else num(wape(b["actual_sales"], b["baseline_sales"])),
+    }
 
-# 2. score the test window once
-test_f["pred_rule"] = apply_rule(test_f, test_f["pred"])
-print("TEST WAPE model:", wape(test_f["sales"], test_f["pred"]), "| with rule:", wape(test_f["sales"], test_f["pred_rule"]))
-test_f["abs_error_rule"] = (test_f["sales"] - test_f["pred_rule"]).abs()
-bf2 = test_f.groupby("family")[["abs_error_rule", "sales"]].sum()
-bf2["rule_wape"] = bf2["abs_error_rule"] / bf2["sales"] * 100
-print("families where model+rule beats the baseline:", (bf2["rule_wape"] < bf["baseline_wape"]).sum(), "of", len(bf2))
-print("BOOKS total with rule:", test_f[test_f["family"] == "BOOKS"]["pred_rule"].sum())
+
+# ---------- endpoints ----------
+@app.get("/api/health")
+def health():
+    return {"status": "ok", "version": "0.1.0"}
+
+
+@app.get("/api/filters")
+def filters():
+    return {
+        "stores": [{"store_nbr": int(r.store_nbr), "city": r.city, "state": r.state,
+                    "type": r.type, "cluster": int(r.cluster)} for r in STORES.itertuples()],
+        "families": sorted(FUTURE["family"].unique().tolist()),
+        "date_min": day(BACKTEST["date"].min()),
+        "date_max": day(FUTURE["date"].max()),
+    }
+
+
+@app.get("/api/forecast")
+def forecast(store_nbr: int = Query(...), family: str = Query(...),
+             horizon_days: int = Query(..., description="7, 14 or 28 (at most 16 days are available)")):
+    family = family.strip().upper()
+    if horizon_days not in (7, 14, 28):
+        fail(422, "VALIDATION_ERROR", "horizon_days must be 7, 14 or 28.")
+    f = FUTURE[(FUTURE["store_nbr"] == store_nbr) & (FUTURE["family"] == family)].sort_values("date")
+    if f.empty:
+        fail(404, "NOT_FOUND", "No forecast for this store and product family.")
+    b = BACKTEST[(BACKTEST["store_nbr"] == store_nbr) & (BACKTEST["family"] == family)].sort_values("date")
+
+    used = min(horizon_days, MAX_HORIZON)
+    f = f.head(used)
+    m = series_metrics(b)
+
+    # confidence from this series' backtest WAPE (our own simple rule)
+    if m["wape"] is None:
+        confidence = "low"
+    elif m["wape"] < 20:
+        confidence = "high"
+    elif m["wape"] < 40:
+        confidence = "medium"
+    else:
+        confidence = "low"
+
+    messages = []
+    low_volume = b["actual_sales"].sum() < 20
+    if low_volume:
+        messages.append("This product sells very little here, so its forecast is unreliable.")
+    if horizon_days > used:
+        messages.append("Only %d days of forecast are available." % used)
+
+    window = HOLIDAYS[(HOLIDAYS["date"] >= f["date"].min()) & (HOLIDAYS["date"] <= f["date"].max())]
+    return {
+        "store_nbr": store_nbr, "family": family, "horizon_days": used,
+        "generated_at": GENERATED_AT, "model_name": "gradient_boosting_with_slow_mover_rule",
+        "confidence_level": confidence,
+        "low_data_warning": bool(low_volume or horizon_days > used),
+        "data_warning_message": " ".join(messages) if messages else None,
+        "history": [{"date": day(r.date), "actual_sales": num(r.actual_sales)} for r in b.itertuples()],
+        "points": [{"date": day(r.date), "forecast_sales": num(r.forecast_sales),
+                    "lower_bound": num(r.lower_bound), "upper_bound": num(r.upper_bound),
+                    "baseline_sales": None} for r in f.itertuples()],
+        "metrics": m,
+        "holidays_in_window": [{"date": day(r.date), "name": r.description} for r in window.itertuples()],
+    }
+
+
+@app.get("/api/performance")
+def performance(family: str | None = Query(None)):
+    if family is not None:
+        family = family.strip().upper()
+    b = BACKTEST if family is None else BACKTEST[BACKTEST["family"] == family]
+    if b.empty:
+        fail(404, "NOT_FOUND", "No backtest data for this selection.")
+    m = series_metrics(b)
+    improvement = None
+    if m["wape"] is not None and m["baseline_wape"]:
+        improvement = (m["baseline_wape"] - m["wape"]) / m["baseline_wape"] * 100
+    daily = b.groupby("date")[["actual_sales", "forecast_sales", "baseline_sales"]].sum().reset_index()
+    by_family = []
+    for fam, g in BACKTEST.groupby("family"):
+        total = g["actual_sales"].sum()
+        by_family.append({"family": fam, "wape": None if total == 0 else num(wape(g["actual_sales"], g["forecast_sales"]))})
+    by_family.sort(key=lambda r: (r["wape"] is None, -(r["wape"] or 0)))
+    return {
+        "summary": {**{k: m[k] for k in ("mae", "wape", "baseline_mae", "baseline_wape")},
+                    "improvement_pct": num(improvement),
+                    "test_start": METRICS["test_start"], "test_end": METRICS["test_end"]},
+        "series": [{"date": day(r.date), "actual_sales": num(r.actual_sales),
+                    "forecast_sales": num(r.forecast_sales), "baseline_sales": num(r.baseline_sales)}
+                   for r in daily.itertuples()],
+        "by_family": by_family,
+    }
