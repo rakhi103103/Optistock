@@ -1,3 +1,4 @@
+
 import json
 import os
 from datetime import datetime, timezone
@@ -7,151 +8,792 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 
 from src.forecasting.metrics import mae, wape
 
-app = FastAPI(title="OptiStock API", version="0.1.0")
-app.add_middleware(CORSMiddleware,
-                   allow_origins=["http://localhost:5173", "http://localhost:3000"],
-                   allow_methods=["*"], allow_headers=["*"])
 
-# ---------- load the saved files once, when the server starts ----------
-FUTURE = pd.read_csv("data/processed/forecast_future.csv", parse_dates=["date"])
-BACKTEST = pd.read_csv("data/processed/backtest.csv", parse_dates=["date"])
+# ============================================================
+# 1. APPLICATION SETUP
+# ============================================================
+
+app = FastAPI(
+    title="OptiStock API",
+    version="0.2.0"
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://localhost:3000"
+    ],
+    allow_methods=["*"],
+    allow_headers=["*"]
+)
+
+
+# ============================================================
+# 2. LOAD DATA
+# ============================================================
+
+FUTURE = pd.read_csv(
+    "data/processed/forecast_future.csv",
+    parse_dates=["date"]
+)
+
+BACKTEST = pd.read_csv(
+    "data/processed/backtest.csv",
+    parse_dates=["date"]
+)
+
 STORES = pd.read_csv("data/sample/stores.csv")
+
 with open("data/processed/metrics.json") as f:
     METRICS = json.load(f)
-HOLIDAYS = pd.read_csv("data/sample/holidays_events.csv", parse_dates=["date"])
-HOLIDAYS = HOLIDAYS[(HOLIDAYS["locale"] == "National") & (~HOLIDAYS["transferred"])
-                    & (HOLIDAYS["type"].isin(["Holiday", "Transfer", "Additional", "Bridge"]))]
-GENERATED_AT = datetime.fromtimestamp(os.path.getmtime("data/processed/forecast_future.csv"),
-                                      tz=timezone.utc).isoformat()
-MAX_HORIZON = FUTURE["date"].nunique()   # we only forecast 16 days
+
+HOLIDAYS = pd.read_csv(
+    "data/sample/holidays_events.csv",
+    parse_dates=["date"]
+)
+
+# Convert transferred values safely into True/False.
+transferred = (
+    HOLIDAYS["transferred"]
+    .astype(str)
+    .str.lower()
+    .isin(["true", "1", "yes"])
+)
+
+HOLIDAYS = HOLIDAYS[
+    (HOLIDAYS["locale"] == "National")
+    & (~transferred)
+    & (
+        HOLIDAYS["type"].isin(
+            ["Holiday", "Transfer", "Additional", "Bridge"]
+        )
+    )
+]
+
+GENERATED_AT = datetime.fromtimestamp(
+    os.path.getmtime("data/processed/forecast_future.csv"),
+    tz=timezone.utc
+).isoformat()
+
+MAX_HORIZON = FUTURE["date"].nunique()
 
 
-# ---------- error format from the contract: error_code, message ----------
+# ============================================================
+# 3. INVENTORY INPUT MODELS
+# ============================================================
+
+class InventoryItem(BaseModel):
+
+    store_nbr: int
+
+    family: str
+
+    stock_on_hand: float = Field(ge=0)
+
+    lead_time_days: int = Field(gt=0, le=365)
+
+    safety_stock_days: float = Field(
+        default=2,
+        ge=0,
+        le=365
+    )
+
+
+class InventoryRequest(BaseModel):
+
+    items: list[InventoryItem]
+
+
+# ============================================================
+# 4. ERROR HANDLING
+# ============================================================
+
 def fail(status, code, message):
-    raise HTTPException(status_code=status, detail={"error_code": code, "message": message})
+
+    raise HTTPException(
+        status_code=status,
+        detail={
+            "error_code": code,
+            "message": message
+        }
+    )
 
 
 @app.exception_handler(HTTPException)
 async def http_error(request, exc):
-    body = exc.detail if isinstance(exc.detail, dict) else {"error_code": "ERROR", "message": str(exc.detail)}
-    return JSONResponse(status_code=exc.status_code, content=body)
+
+    body = (
+        exc.detail
+        if isinstance(exc.detail, dict)
+        else {
+            "error_code": "ERROR",
+            "message": str(exc.detail)
+        }
+    )
+
+    return JSONResponse(
+        status_code=exc.status_code,
+        content=body
+    )
 
 
 @app.exception_handler(RequestValidationError)
 async def validation_error(request, exc):
-    errors = [{"field": str(e["loc"][-1]), "message": e["msg"]} for e in exc.errors()]
-    return JSONResponse(status_code=422, content={"error_code": "VALIDATION_ERROR",
-                        "message": "Some inputs are not valid.", "errors": errors})
+
+    errors = [
+        {
+            "field": str(error["loc"][-1]),
+            "message": error["msg"]
+        }
+        for error in exc.errors()
+    ]
+
+    return JSONResponse(
+        status_code=422,
+        content={
+            "error_code": "VALIDATION_ERROR",
+            "message": "Some inputs are not valid.",
+            "errors": errors
+        }
+    )
 
 
-# ---------- small helpers ----------
-def num(x):
-    """number or None (JSON cannot hold NaN)"""
-    return None if pd.isna(x) else float(x)
+# ============================================================
+# 5. HELPER FUNCTIONS
+# ============================================================
+
+def num(value):
+    """Convert numeric values into JSON-safe numbers."""
+
+    if pd.isna(value):
+        return None
+
+    return float(value)
 
 
-def day(d):
-    return d.strftime("%Y-%m-%d")
+def day(date_value):
+
+    return pd.Timestamp(date_value).strftime("%Y-%m-%d")
 
 
-def series_metrics(b):
-    actual_total = b["actual_sales"].sum()
+def series_metrics(data):
+
+    if data.empty:
+        return {
+            "mae": None,
+            "wape": None,
+            "baseline_mae": None,
+            "baseline_wape": None
+        }
+
+    actual_total = data["actual_sales"].sum()
+
     return {
-        "mae": num(mae(b["actual_sales"], b["forecast_sales"])),
-        "wape": None if actual_total == 0 else num(wape(b["actual_sales"], b["forecast_sales"])),
-        "baseline_mae": num(mae(b["actual_sales"], b["baseline_sales"])),
-        "baseline_wape": None if actual_total == 0 else num(wape(b["actual_sales"], b["baseline_sales"])),
+        "mae": num(
+            mae(
+                data["actual_sales"],
+                data["forecast_sales"]
+            )
+        ),
+
+        "wape": (
+            None
+            if actual_total == 0
+            else num(
+                wape(
+                    data["actual_sales"],
+                    data["forecast_sales"]
+                )
+            )
+        ),
+
+        "baseline_mae": num(
+            mae(
+                data["actual_sales"],
+                data["baseline_sales"]
+            )
+        ),
+
+        "baseline_wape": (
+            None
+            if actual_total == 0
+            else num(
+                wape(
+                    data["actual_sales"],
+                    data["baseline_sales"]
+                )
+            )
+        )
     }
 
 
-# ---------- endpoints ----------
+def family_performance():
+
+    results = []
+
+    for family, group in BACKTEST.groupby("family"):
+
+        total = group["actual_sales"].sum()
+
+        score = (
+            None
+            if total == 0
+            else num(
+                wape(
+                    group["actual_sales"],
+                    group["forecast_sales"]
+                )
+            )
+        )
+
+        results.append({
+            "family": str(family),
+            "wape": score
+        })
+
+    return results
+
+
+# ============================================================
+# 6. HEALTH ENDPOINT
+# ============================================================
+
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "version": "0.1.0"}
 
+    return {
+        "status": "ok",
+        "version": "0.2.0"
+    }
+
+
+# ============================================================
+# 7. FILTERS ENDPOINT
+# ============================================================
 
 @app.get("/api/filters")
 def filters():
+
+    stores = []
+
+    for _, row in STORES.iterrows():
+
+        stores.append({
+            "store_nbr": int(row["store_nbr"]),
+            "city": row["city"],
+            "state": row["state"],
+            "type": row["type"],
+            "cluster": int(row["cluster"])
+        })
+
     return {
-        "stores": [{"store_nbr": int(r.store_nbr), "city": r.city, "state": r.state,
-                    "type": r.type, "cluster": int(r.cluster)} for r in STORES.itertuples()],
-        "families": sorted(FUTURE["family"].unique().tolist()),
+        "stores": stores,
+
+        "families": sorted(
+            FUTURE["family"].unique().tolist()
+        ),
+
         "date_min": day(BACKTEST["date"].min()),
-        "date_max": day(FUTURE["date"].max()),
+
+        "date_max": day(FUTURE["date"].max())
     }
 
 
-@app.get("/api/forecast")
-def forecast(store_nbr: int = Query(...), family: str = Query(...),
-             horizon_days: int = Query(..., description="7, 14 or 28 (at most 16 days are available)")):
-    if horizon_days not in (7, 14, 28):
-        fail(422, "VALIDATION_ERROR", "horizon_days must be 7, 14 or 28.")
-    f = FUTURE[(FUTURE["store_nbr"] == store_nbr) & (FUTURE["family"] == family)].sort_values("date")
-    if f.empty:
-        fail(404, "NOT_FOUND", "No forecast for this store and product family.")
-    b = BACKTEST[(BACKTEST["store_nbr"] == store_nbr) & (BACKTEST["family"] == family)].sort_values("date")
+# ============================================================
+# 8. FORECAST ENDPOINT
+# ============================================================
 
-    used = min(horizon_days, MAX_HORIZON)
+@app.get("/api/forecast")
+def forecast(
+    store_nbr: int = Query(...),
+    family: str = Query(...),
+    horizon_days: int = Query(
+        ...,
+        description="7, 14 or 28 days"
+    )
+):
+
+    family = family.strip().upper()
+
+    if horizon_days not in (7, 14, 28):
+
+        fail(
+            422,
+            "VALIDATION_ERROR",
+            "horizon_days must be 7, 14 or 28."
+        )
+
+    f = FUTURE[
+        (FUTURE["store_nbr"] == store_nbr)
+        & (FUTURE["family"] == family)
+    ].sort_values("date")
+
+    if f.empty:
+
+        fail(
+            404,
+            "NOT_FOUND",
+            "No forecast for this store and product family."
+        )
+
+    b = BACKTEST[
+        (BACKTEST["store_nbr"] == store_nbr)
+        & (BACKTEST["family"] == family)
+    ].sort_values("date")
+
+    used = min(horizon_days, len(f))
+
     f = f.head(used)
+
     m = series_metrics(b)
 
-    # confidence from this series' backtest WAPE (our own simple rule)
+    # Simple confidence rule based on historical WAPE.
     if m["wape"] is None:
         confidence = "low"
+
     elif m["wape"] < 20:
         confidence = "high"
+
     elif m["wape"] < 40:
         confidence = "medium"
+
     else:
         confidence = "low"
 
     messages = []
-    low_volume = b["actual_sales"].sum() < 20
-    if low_volume:
-        messages.append("This product sells very little here, so its forecast is unreliable.")
-    if horizon_days > used:
-        messages.append("Only %d days of forecast are available." % used)
 
-    window = HOLIDAYS[(HOLIDAYS["date"] >= f["date"].min()) & (HOLIDAYS["date"] <= f["date"].max())]
+    low_volume = (
+        b.empty or b["actual_sales"].sum() < 20
+    )
+
+    if low_volume:
+        messages.append(
+            "This product sells very little here, "
+            "so its forecast may be unreliable."
+        )
+
+    if horizon_days > used:
+        messages.append(
+            f"Only {used} days of forecast are available."
+        )
+
+    window = HOLIDAYS[
+        (HOLIDAYS["date"] >= f["date"].min())
+        & (HOLIDAYS["date"] <= f["date"].max())
+    ]
+
     return {
-        "store_nbr": store_nbr, "family": family, "horizon_days": used,
-        "generated_at": GENERATED_AT, "model_name": "gradient_boosting_with_slow_mover_rule",
+
+        "store_nbr": store_nbr,
+
+        "family": family,
+
+        "horizon_days": used,
+
+        "generated_at": GENERATED_AT,
+
+        "model_name": "HistGradientBoostingRegressor",
+
         "confidence_level": confidence,
-        "low_data_warning": bool(low_volume or horizon_days > used),
-        "data_warning_message": " ".join(messages) if messages else None,
-        "history": [{"date": day(r.date), "actual_sales": num(r.actual_sales)} for r in b.itertuples()],
-        "points": [{"date": day(r.date), "forecast_sales": num(r.forecast_sales),
-                    "lower_bound": num(r.lower_bound), "upper_bound": num(r.upper_bound),
-                    "baseline_sales": None} for r in f.itertuples()],
+
+        "low_data_warning": bool(
+            low_volume or horizon_days > used
+        ),
+
+        "data_warning_message": (
+            " ".join(messages) if messages else None
+        ),
+
+        "history": [
+            {
+                "date": day(r.date),
+                "actual_sales": num(r.actual_sales)
+            }
+            for r in b.itertuples()
+        ],
+
+        "points": [
+            {
+                "date": day(r.date),
+                "forecast_sales": num(r.forecast_sales),
+                "lower_bound": num(r.lower_bound),
+                "upper_bound": num(r.upper_bound),
+                "baseline_sales": None
+            }
+            for r in f.itertuples()
+        ],
+
         "metrics": m,
-        "holidays_in_window": [{"date": day(r.date), "name": r.description} for r in window.itertuples()],
+
+        "holidays_in_window": [
+            {
+                "date": day(r.date),
+                "name": r.description
+            }
+            for r in window.itertuples()
+        ]
     }
 
 
+# ============================================================
+# 9. MODEL PERFORMANCE ENDPOINT
+# ============================================================
+
 @app.get("/api/performance")
-def performance(family: str | None = Query(None)):
-    b = BACKTEST if family is None else BACKTEST[BACKTEST["family"] == family]
+def performance(
+    family: str | None = Query(None)
+):
+
+    if family is not None:
+        family = family.strip().upper()
+
+    b = (
+        BACKTEST
+        if family is None
+        else BACKTEST[BACKTEST["family"] == family]
+    )
+
     if b.empty:
-        fail(404, "NOT_FOUND", "No backtest data for this selection.")
+
+        fail(
+            404,
+            "NOT_FOUND",
+            "No backtest data for this selection."
+        )
+
     m = series_metrics(b)
+
     improvement = None
-    if m["wape"] is not None and m["baseline_wape"]:
-        improvement = (m["baseline_wape"] - m["wape"]) / m["baseline_wape"] * 100
-    daily = b.groupby("date")[["actual_sales", "forecast_sales", "baseline_sales"]].sum().reset_index()
-    by_family = []
-    for fam, g in BACKTEST.groupby("family"):
-        total = g["actual_sales"].sum()
-        by_family.append({"family": fam, "wape": None if total == 0 else num(wape(g["actual_sales"], g["forecast_sales"]))})
-    by_family.sort(key=lambda r: (r["wape"] is None, -(r["wape"] or 0)))
+
+    if (
+        m["wape"] is not None
+        and m["baseline_wape"] is not None
+        and m["baseline_wape"] != 0
+    ):
+
+        improvement = (
+            (m["baseline_wape"] - m["wape"])
+            / m["baseline_wape"]
+        ) * 100
+
+    daily = (
+        b.groupby("date")[
+            [
+                "actual_sales",
+                "forecast_sales",
+                "baseline_sales"
+            ]
+        ]
+        .sum()
+        .reset_index()
+    )
+
+    by_family = family_performance()
+
+    by_family.sort(
+        key=lambda row: (
+            row["wape"] is None,
+            -(row["wape"] or 0)
+        )
+    )
+
     return {
-        "summary": {**{k: m[k] for k in ("mae", "wape", "baseline_mae", "baseline_wape")},
-                    "improvement_pct": num(improvement),
-                    "test_start": METRICS["test_start"], "test_end": METRICS["test_end"]},
-        "series": [{"date": day(r.date), "actual_sales": num(r.actual_sales),
-                    "forecast_sales": num(r.forecast_sales), "baseline_sales": num(r.baseline_sales)}
-                   for r in daily.itertuples()],
-        "by_family": by_family,
+
+        "summary": {
+
+            "mae": m["mae"],
+
+            "wape": m["wape"],
+
+            "baseline_mae": m["baseline_mae"],
+
+            "baseline_wape": m["baseline_wape"],
+
+            "improvement_pct": num(improvement),
+
+            "test_start": METRICS["test_start"],
+
+            "test_end": METRICS["test_end"]
+        },
+
+        "series": [
+            {
+                "date": day(r.date),
+                "actual_sales": num(r.actual_sales),
+                "forecast_sales": num(r.forecast_sales),
+                "baseline_sales": num(r.baseline_sales)
+            }
+            for r in daily.itertuples()
+        ],
+
+        "by_family": by_family
+    }
+
+
+# ============================================================
+# 10. DASHBOARD SUMMARY
+# ============================================================
+
+@app.get("/api/dashboard")
+def dashboard():
+
+    total_forecast = FUTURE["forecast_sales"].sum()
+
+    total_actual = BACKTEST["actual_sales"].sum()
+
+    metrics = series_metrics(BACKTEST)
+
+    families = family_performance()
+
+    valid_families = [
+        row for row in families
+        if row["wape"] is not None
+    ]
+
+    best_families = sorted(
+        valid_families,
+        key=lambda row: row["wape"]
+    )[:5]
+
+    worst_families = sorted(
+        valid_families,
+        key=lambda row: row["wape"],
+        reverse=True
+    )[:5]
+
+    return {
+
+        "forecast_period": {
+            "start": day(FUTURE["date"].min()),
+            "end": day(FUTURE["date"].max())
+        },
+
+        "total_forecast_sales": num(total_forecast),
+
+        "total_actual_sales_in_backtest": num(total_actual),
+
+        "model_wape": metrics["wape"],
+
+        "baseline_wape": metrics["baseline_wape"],
+
+        "best_performing_families": best_families,
+
+        "worst_performing_families": worst_families
+    }
+
+
+# ============================================================
+# 11. INVENTORY RISK AND REORDER ANALYSIS
+# ============================================================
+
+@app.post("/api/inventory/analyze")
+def analyze_inventory(request: InventoryRequest):
+
+    results = []
+
+    not_found = []
+
+    for item in request.items:
+
+        family = item.family.strip().upper()
+
+        forecast_data = FUTURE[
+            (FUTURE["store_nbr"] == item.store_nbr)
+            & (FUTURE["family"] == family)
+        ].sort_values("date")
+
+        if forecast_data.empty:
+
+            not_found.append({
+                "store_nbr": item.store_nbr,
+                "family": family
+            })
+
+            continue
+
+        forecast_days = len(forecast_data)
+
+        horizon_insufficient = (
+            item.lead_time_days > forecast_days
+        )
+
+        average_daily_demand = (
+            forecast_data["forecast_sales"].mean()
+        )
+
+        # Demand covered by the available forecast.
+        expected_demand = forecast_data.head(
+            item.lead_time_days
+        )["forecast_sales"].sum()
+
+        safety_stock = (
+            average_daily_demand * item.safety_stock_days
+        )
+
+        stock_remaining = (
+            item.stock_on_hand - expected_demand
+        )
+
+        if average_daily_demand > 0:
+
+            days_remaining = (
+                item.stock_on_hand / average_daily_demand
+            )
+
+        else:
+            days_remaining = None
+
+        # Do not provide a definitive reorder quantity
+        # when the forecast cannot cover the lead time.
+        if horizon_insufficient:
+
+            reorder_quantity = None
+
+        else:
+
+            required_stock = (
+                expected_demand + safety_stock
+            )
+
+            reorder_quantity = max(
+                0,
+                required_stock - item.stock_on_hand
+            )
+
+        # Risk classification.
+        if days_remaining is None:
+
+            risk = "low"
+
+        elif days_remaining <= item.lead_time_days:
+
+            risk = "high"
+
+        elif days_remaining <= (
+            item.lead_time_days + item.safety_stock_days
+        ):
+
+            risk = "medium"
+
+        else:
+
+            risk = "low"
+
+        results.append({
+
+            "store_nbr": item.store_nbr,
+
+            "family": family,
+
+            "current_stock": num(item.stock_on_hand),
+
+            "average_daily_demand": num(
+                average_daily_demand
+            ),
+
+            "expected_demand": num(expected_demand),
+
+            "safety_stock": num(safety_stock),
+
+            "days_of_stock_remaining": num(days_remaining),
+
+            "stock_after_available_forecast_period": num(
+                stock_remaining
+            ),
+
+            "reorder_quantity": num(reorder_quantity),
+
+            "inventory_risk": risk,
+
+            "forecast_horizon_insufficient": bool(
+                horizon_insufficient
+            ),
+
+            "warning": (
+                "Forecast horizon is shorter than supplier lead time. "
+                "A reliable reorder quantity cannot be calculated."
+                if horizon_insufficient
+                else None
+            )
+        })
+
+    return {
+
+        "items_analyzed": len(results),
+
+        "items_not_found": len(not_found),
+
+        "not_found": not_found,
+
+        "results": results
+    }
+
+
+# ============================================================
+# 12. POSSIBLE DEAD-STOCK DETECTION
+# ============================================================
+
+@app.get("/api/inventory/dead-stock")
+def dead_stock(
+    zero_sales_days: int = Query(
+        10,
+        ge=1,
+        le=16
+    )
+):
+
+    results = []
+
+    for (store, family), group in BACKTEST.groupby(
+        ["store_nbr", "family"]
+    ):
+
+        group = (
+            group.sort_values("date")
+            .tail(16)
+        )
+
+        zero_days = int(
+            (group["actual_sales"] == 0).sum()
+        )
+
+        average_sales = (
+            group["actual_sales"].mean()
+        )
+
+        if zero_days >= zero_sales_days:
+
+            results.append({
+
+                "store_nbr": int(store),
+
+                "family": family,
+
+                "zero_sales_days": zero_days,
+
+                "average_daily_sales": num(average_sales),
+
+                "status": "possible_dead_stock"
+            })
+
+    return {
+
+        "lookback_period_days": 16,
+
+        "zero_sales_threshold": zero_sales_days,
+
+        "possible_dead_stock_items": len(results),
+
+        "results": results,
+
+        "warning": (
+            "This is a sales-based indicator. "
+            "It does not confirm actual unsold inventory. "
+            "Inventory records are needed for confirmation."
+        )
     }
