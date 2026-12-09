@@ -1,0 +1,287 @@
+
+// The one place where requests are made.
+import { API_BASE_URL, USE_MOCK, MAX_UPLOAD_MB } from '../config.js';
+
+// Token is held in memory only.
+let accessToken = null;
+let unauthorizedHandler = null;
+
+export function setAccessToken(token) {
+  accessToken = token || null;
+}
+
+export function setUnauthorizedHandler(fn) {
+  unauthorizedHandler = fn;
+}
+
+// These requests never carry the token.
+const PUBLIC_PATHS = new Set([
+  '/auth/login',
+  '/auth/register',
+  '/health',
+]);
+
+// These endpoints are currently implemented by our FastAPI backend.
+const REAL_API_PATHS = new Set([
+  '/health',
+  '/filters',
+  '/forecast',
+  '/performance',
+  '/dashboard/summary',
+]);
+
+export class ApiError extends Error {
+  constructor({ status, error_code, message, errors }) {
+    super(message || 'Request failed');
+    this.name = 'ApiError';
+    this.status = status;
+    this.error_code = error_code;
+    this.errors = Array.isArray(errors) ? errors : [];
+  }
+}
+
+const CODE_BY_STATUS = {
+  400: 'VALIDATION_ERROR',
+  422: 'VALIDATION_ERROR',
+  401: 'UNAUTHENTICATED',
+  403: 'FORBIDDEN',
+  404: 'NOT_FOUND',
+  409: 'CONFLICT',
+  413: 'FILE_TOO_LARGE',
+  415: 'UNSUPPORTED_FILE_TYPE',
+  429: 'RATE_LIMITED',
+};
+
+function toApiError(status, data) {
+  const body = data && typeof data === 'object' ? data : {};
+
+  return new ApiError({
+    status,
+    error_code: body.error_code || CODE_BY_STATUS[status] || 'SERVER_ERROR',
+    message: typeof body.message === 'string' ? body.message : '',
+    errors: body.errors,
+  });
+}
+
+function buildUrl(path, query) {
+  const params = new URLSearchParams();
+
+  if (query) {
+    for (const [key, value] of Object.entries(query)) {
+      if (value === undefined || value === null || value === '') continue;
+      params.append(key, String(value));
+    }
+  }
+
+  const queryString = params.toString();
+
+  return `${API_BASE_URL}${path}${queryString ? `?${queryString}` : ''}`;
+}
+
+function parseJson(text) {
+  if (!text) return null;
+
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+function authHeader(path) {
+  return accessToken && !PUBLIC_PATHS.has(path)
+    ? { Authorization: `Bearer ${accessToken}` }
+    : {};
+}
+
+async function fetchRequest({ method, path, query, body }) {
+  const headers = {
+    Accept: 'application/json',
+    ...authHeader(path),
+  };
+
+  if (body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+  }
+
+  let response;
+
+  try {
+    response = await fetch(buildUrl(path, query), {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+  } catch {
+    return { status: 0, data: null };
+  }
+
+  const text = await response.text().catch(() => '');
+
+  return {
+    status: response.status,
+    data: parseJson(text),
+  };
+}
+
+// Upload requests use XMLHttpRequest for progress reporting.
+function xhrUpload({ method, path, formData, onUploadProgress }) {
+  return new Promise((resolve) => {
+    const xhr = new XMLHttpRequest();
+
+    xhr.open(method, buildUrl(path));
+
+    const auth = authHeader(path);
+
+    if (auth.Authorization) {
+      xhr.setRequestHeader('Authorization', auth.Authorization);
+    }
+
+    xhr.setRequestHeader('Accept', 'application/json');
+
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable && onUploadProgress) {
+        onUploadProgress(
+          Math.round((event.loaded / event.total) * 100)
+        );
+      }
+    };
+
+    xhr.onload = () => {
+      resolve({
+        status: xhr.status,
+        data: parseJson(xhr.responseText),
+      });
+    };
+
+    xhr.onerror = () => {
+      resolve({ status: 0, data: null });
+    };
+
+    xhr.send(formData);
+  });
+}
+
+/**
+ * Sends a request to either the mock server or the real backend.
+ * Real API is used only for endpoints that currently exist.
+ */
+export async function request(method, path, options = {}) {
+  const { query, body, formData, onUploadProgress } = options;
+
+  const useRealApi =
+    !USE_MOCK && REAL_API_PATHS.has(path);
+
+  let result;
+
+  if (!useRealApi) {
+    const { mockRequest } = await import('../mocks/server.js');
+
+    result = await mockRequest({
+      method,
+      path,
+      query,
+      body,
+      formData,
+      onUploadProgress,
+      token: PUBLIC_PATHS.has(path) ? null : accessToken,
+    });
+  } else if (formData) {
+    result = await xhrUpload({
+      method,
+      path,
+      formData,
+      onUploadProgress,
+    });
+  } else {
+    result = await fetchRequest({
+      method,
+      path,
+      query,
+      body,
+    });
+  }
+
+  const { status, data } = result;
+
+  if (status >= 200 && status < 300) {
+    return data;
+  }
+
+  const error = toApiError(status, data);
+
+  if (
+    status === 401 &&
+    !PUBLIC_PATHS.has(path) &&
+    unauthorizedHandler
+  ) {
+    unauthorizedHandler();
+  }
+
+  throw error;
+}
+
+export const SESSION_ENDED_MESSAGE =
+  'Your session has ended. Please log in again.';
+
+export const FORBIDDEN_MESSAGE =
+  'You do not have permission to do this.';
+
+export function errorMessage(error) {
+  if (!(error instanceof ApiError)) {
+    return 'Something went wrong. Please try again.';
+  }
+
+  switch (error.status) {
+    case 400:
+    case 422:
+      return error.message ||
+        'Some information needs fixing. Please check the highlighted fields.';
+
+    case 401:
+      return SESSION_ENDED_MESSAGE;
+
+    case 403:
+      return FORBIDDEN_MESSAGE;
+
+    case 404:
+      return error.message ||
+        'We could not find what you were looking for.';
+
+    case 409:
+      return 'This item was already decided. We refreshed it so you can see its current status.';
+
+    case 413:
+      return `This file is larger than the ${MAX_UPLOAD_MB} MB limit. Please choose a smaller file.`;
+
+    case 415:
+      return 'Only CSV files are accepted. Please choose a .csv file.';
+
+    case 429:
+      return 'Too many requests at once. Please wait a moment and try again.';
+
+    case 0:
+      return 'We could not reach the server. Please check your connection and try again.';
+
+    default:
+      return 'Something went wrong on our side. Please try again.';
+  }
+}
+
+export function fieldErrors(error) {
+  const output = {};
+
+  if (error instanceof ApiError) {
+    for (const item of error.errors) {
+      if (item && item.field && !output[item.field]) {
+        output[item.field] = item.message;
+      }
+    }
+  }
+
+  return output;
+}
+
+export const isRetryable = (error) =>
+  error instanceof ApiError &&
+  (error.status === 0 || error.status >= 500 || error.status === 429);

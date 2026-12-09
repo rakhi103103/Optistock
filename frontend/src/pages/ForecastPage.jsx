@@ -1,0 +1,153 @@
+import { useState } from 'react';
+import PageHeader, { LowDataBanner } from '../components/PageHeader.jsx';
+import FilterBar from '../components/FilterBar.jsx';
+import KpiCard from '../components/KpiCard.jsx';
+import ForecastChart from '../components/ForecastChart.jsx';
+import ExplainDrawer from '../components/ExplainDrawer.jsx';
+import { ConfidenceBadge } from '../components/Badges.jsx';
+import { AsyncContent, EmptyState } from '../components/States.jsx';
+import Icon from '../components/Icon.jsx';
+import * as api from '../api/endpoints.js';
+import { useApi } from '../hooks/useApi.js';
+import { useFilters } from '../context/FiltersContext.jsx';
+import { formatDate, formatDateTime, formatDateWithWeekday, formatNumber, formatPct, formatUnits, isNil } from '../utils/format.js';
+import { isWithin } from '../utils/dates.js';
+
+export default function ForecastPage() {
+  const { effective } = useFilters();
+  const { store_nbr, family, horizon_days } = effective;
+  const [explain, setExplain] = useState(null);
+  const result = useApi(() => api.getForecast({ store_nbr, family, horizon_days }), [store_nbr, family, horizon_days], {
+    enabled: store_nbr !== '' && family !== '',
+  });
+
+  return (
+    <>
+      <PageHeader title="Forecast" description="Expected sales, how sure we are, and whether the model beats a simple rule." />
+      <FilterBar fields={['store_nbr', 'family', 'horizon_days', 'dates']} required />
+      <AsyncContent result={result} loadingLabel="Loading the forecast..." isEmpty={(d) => !Array.isArray(d.points) || d.points.length === 0} empty={<EmptyState title="No forecast for this selection" text="Try another store, product family or horizon." />}>
+        {(data) => <ForecastBody data={data} dateFrom={effective.date_from} dateTo={effective.date_to} onExplain={setExplain} />}
+      </AsyncContent>
+      <ExplainDrawer target={explain} onClose={() => setExplain(null)} />
+    </>
+  );
+}
+
+function comparisonSentence(m) {
+  if (isNil(m.wape) || isNil(m.baseline_wape)) return 'There is not enough data yet to compare the model with the simple rule.';
+  if (m.wape < m.baseline_wape) {
+    const better = ((m.baseline_wape - m.wape) / m.baseline_wape) * 100;
+    return `The model's typical error (${formatPct(m.wape)}) is ${formatPct(better)} smaller than the simple rule's (${formatPct(m.baseline_wape)}), so it is the better guide here.`;
+  }
+  return `The model is not better than the simple rule for this selection (error ${formatPct(m.wape)} versus ${formatPct(m.baseline_wape)}). Treat this forecast with extra caution.`;
+}
+
+function ForecastBody({ data, dateFrom, dateTo, onExplain }) {
+  const m = data.metrics || {};
+  const history = (Array.isArray(data.history) ? data.history : []).filter((h) => isWithin(h.date, dateFrom || null, dateTo || null));
+  const points = Array.isArray(data.points) ? data.points : [];
+  const holidays = Array.isArray(data.holidays_in_window) ? data.holidays_in_window : [];
+  const modelWorse = !isNil(m.wape) && !isNil(m.baseline_wape) && m.wape >= m.baseline_wape;
+  const total = (k) => points.reduce((a, p) => a + (Number(p[k]) || 0), 0);
+
+  return (
+    <div className="stack-24">
+      <LowDataBanner show={data.low_data_warning === true} message={data.data_warning_message} />
+
+      <section className="card">
+        <div className="card-head">
+          <div>
+            <h2 className="section-title">
+              Store {data.store_nbr} · {data.family} · next {data.horizon_days} days
+            </h2>
+            <p className="small muted">
+              {data.model_name || 'Model'} · generated {formatDateTime(data.generated_at)}
+            </p>
+          </div>
+          <div className="row gap-12 wrap">
+            <ConfidenceBadge level={data.confidence_level} />
+            <button type="button" className="btn btn-secondary btn-small" onClick={() => onExplain({ store_nbr: data.store_nbr, family: data.family, date: points[0]?.date })}>
+              <Icon name="help" /> Why this forecast?
+            </button>
+          </div>
+        </div>
+        <p className="forecast-range">
+          Likely total: <strong>{formatUnits(total('lower_bound'))} – {formatUnits(total('upper_bound'))}</strong> units
+          <span className="muted"> (central estimate about {formatUnits(total('forecast_sales'))})</span>
+        </p>
+        <ForecastChart history={history} points={points} />
+      </section>
+
+      <section aria-labelledby="accuracy-title">
+        <h2 id="accuracy-title" className="section-title">
+          How accurate has it been?
+        </h2>
+        <div className="kpi-grid kpi-grid-4">
+          <KpiCard label="Model MAE" value={formatNumber(m.mae, 1)} sub="avg. units off per day" tooltip="Mean absolute error: on average, how many units the forecast missed by each day." />
+          <KpiCard label="Model WAPE" value={formatPct(m.wape)} sub="error as % of sales" tooltip="Weighted absolute percentage error: total error divided by total sales. Lower is better." />
+          <KpiCard label="Baseline MAE" value={formatNumber(m.baseline_mae, 1)} sub="simple rule" />
+          <KpiCard label="Baseline WAPE" value={formatPct(m.baseline_wape)} sub="simple rule" />
+        </div>
+        <p className={`comparison ${modelWorse ? 'comparison-warn' : ''}`}>
+          {modelWorse && <Icon name="alert" />}
+          {comparisonSentence(m)}
+        </p>
+      </section>
+
+      <div className="grid-2-1">
+        <section className="card">
+          <h2 className="section-title">Forecast by day</h2>
+          <div className="table-wrap">
+            <table className="table">
+              <caption className="sr-only">Forecast range for each day</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Date</th>
+                  <th scope="col" className="num">
+                    Likely range
+                  </th>
+                  <th scope="col" className="num">
+                    Central estimate
+                  </th>
+                  <th scope="col" className="num">
+                    Baseline
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {points.map((p) => (
+                  <tr key={p.date}>
+                    <td>{formatDateWithWeekday(p.date)}</td>
+                    <td className="num">
+                      {formatUnits(p.lower_bound)} – {formatUnits(p.upper_bound)}
+                    </td>
+                    <td className="num muted">≈ {formatUnits(p.forecast_sales)}</td>
+                    <td className="num muted">{formatUnits(p.baseline_sales)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+        <section className="card">
+          <h2 className="section-title">Holidays in this window</h2>
+          {holidays.length === 0 ? (
+            <p className="muted">No holidays or events fall inside the forecast window.</p>
+          ) : (
+            <ul className="holiday-list">
+              {holidays.map((h) => (
+                <li key={`${h.date}-${h.name}`}>
+                  <Icon name="calendar" />
+                  <div>
+                    <strong>{h.name}</strong>
+                    <span className="muted small">{formatDate(h.date)}</span>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      </div>
+    </div>
+  );
+}

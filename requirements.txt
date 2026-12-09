@@ -1,0 +1,10 @@
+
+fastapi
+uvicorn[standard]
+pandas
+numpy
+scikit-learn
+sqlalchemy
+python-multipart
+pwdlib[argon2]
+PyJWT

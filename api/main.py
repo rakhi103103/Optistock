@@ -588,6 +588,93 @@ def dashboard():
 
 
 # ============================================================
+# 10A. DASHBOARD SUMMARY FOR FRONTEND
+# ============================================================
+
+@app.get("/api/dashboard/summary")
+def dashboard_summary(
+    store_nbr: int = Query(...),
+    family: str = Query(...)
+):
+    family = family.strip().upper()
+
+    # Get forecast for the selected store and product family.
+    future = FUTURE[
+        (FUTURE["store_nbr"] == store_nbr)
+        & (FUTURE["family"] == family)
+    ].sort_values("date")
+
+    if future.empty:
+        fail(
+            404,
+            "NOT_FOUND",
+            "No forecast is available for this store and product family."
+        )
+
+    # Get historical backtest data.
+    history = BACKTEST[
+        (BACKTEST["store_nbr"] == store_nbr)
+        & (BACKTEST["family"] == family)
+    ].sort_values("date")
+
+    next_14 = future.head(14)
+    metrics = series_metrics(history)
+
+    # Combine historical and forecast values for the chart.
+    chart_history = [
+        {
+            "date": day(row.date),
+            "actual_sales": num(row.actual_sales),
+            "forecast_sales": None,
+            "lower_bound": None,
+            "upper_bound": None
+        }
+        for row in history.itertuples()
+    ]
+
+    chart_forecast = [
+        {
+            "date": day(row.date),
+            "actual_sales": None,
+            "forecast_sales": num(row.forecast_sales),
+            "lower_bound": num(row.lower_bound),
+            "upper_bound": num(row.upper_bound)
+        }
+        for row in next_14.itertuples()
+    ]
+
+    return {
+        "kpis": {
+            "total_forecast_next_14d": num(
+                next_14["forecast_sales"].sum()
+            ),
+
+            "stockout_risk_items": None,
+            "overstock_risk_items": None,
+            "dead_stock_items": None,
+            "pending_decisions": None,
+
+            "wape_latest": metrics["wape"]
+        },
+
+        "forecast_series": chart_history + chart_forecast,
+
+        "top_alerts": [],
+
+        # Actual inventory records are not connected yet.
+        "risk_counts": {
+            "low": None,
+            "medium": None,
+            "high": None
+        },
+
+        "data_notes": [
+            "Sales history and forecasts use the Favorita sample dataset.",
+            "Live inventory risk, alerts and pending decisions are not connected yet."
+        ]
+    }
+
+# ============================================================
 # 11. INVENTORY RISK AND REORDER ANALYSIS
 # ============================================================
 
