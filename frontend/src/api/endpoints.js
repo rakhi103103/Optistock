@@ -95,6 +95,9 @@ export const updateUser = (user_id, body) =>
 export const getBusinessDashboard = () =>
   request('GET', '/business/dashboard');
 
+export const getBusinessMetrics = () =>
+  request('GET', '/business/metrics');
+
 export const getBusinessForecast = (horizon = 7) =>
   request('GET', '/business/forecast', {
     query: { horizon },

@@ -1,3 +1,4 @@
+
 import json
 import io
 import os
@@ -15,7 +16,7 @@ from fastapi import (
     HTTPException, UploadFile
 )
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, EmailStr, Field
 from pwdlib import PasswordHash
 from sqlalchemy import (
     Column, DateTime, ForeignKey, Integer,
@@ -141,6 +142,21 @@ class StockMovement(Base):
 
 Base.metadata.create_all(bind=engine)
 
+# Safely update existing databases without deleting business data.
+with engine.begin() as connection:
+    upload_columns = {
+        row[1]
+        for row in connection.exec_driver_sql(
+            "PRAGMA table_info(uploads)"
+        ).fetchall()
+    }
+
+    if "rows_accepted" not in upload_columns:
+        connection.exec_driver_sql(
+            "ALTER TABLE uploads "
+            "ADD COLUMN rows_accepted INTEGER NOT NULL DEFAULT 0"
+        )
+
 
 # --------------------------------------------------
 # DATABASE HELPERS
@@ -241,6 +257,7 @@ def read_business_data(upload):
         return pd.read_csv(upload.mapped_path)
     except Exception:
         fail(500, "Could not read business data.")
+
 
 # --------------------------------------------------
 # SUPPORTED DATA FILE READER
@@ -391,10 +408,6 @@ def me(
 # MARKETS
 # --------------------------------------------------
 
-# --------------------------------------------------
-# MARKETS
-# --------------------------------------------------
-
 @router.get("/markets")
 def markets():
     return {
@@ -403,78 +416,61 @@ def markets():
                 "country_code": "IN",
                 "country_name": "India",
                 "cities": [
-                    "Mumbai",
-                    "Thane",
-                    "Navi Mumbai",
-                    "Pune",
-                    "Delhi",
-                    "Bengaluru",
-                    "Hyderabad",
-                    "Chennai",
-                    "Kolkata",
-                    "Ahmedabad"
+                    "Mumbai", "Thane", "Navi Mumbai", "Pune",
+                    "Delhi", "Bengaluru", "Hyderabad", "Chennai",
+                    "Kolkata", "Ahmedabad"
                 ]
             },
             {
-                            "country_code": "CN",
-                            "country_name": "China",
-                            "cities": [
-                                "Beijing", "Shanghai", "Guangzhou", "Shenzhen", "Chengdu", "Chongqing", "Hangzhou", "Wuhan", "Xi'an", "Nanjing", "Tianjin", "Suzhou"
-                            ]
-                        },
+                "country_code": "CN",
+                "country_name": "China",
+                "cities": [
+                    "Beijing", "Shanghai", "Guangzhou", "Shenzhen",
+                    "Chengdu", "Chongqing", "Hangzhou", "Wuhan",
+                    "Xi'an", "Nanjing", "Tianjin", "Suzhou"
+                ]
+            },
             {
-                            "country_code": "JP",
-                            "country_name": "Japan",
-                            "cities": [
-                               "Tokyo", "Osaka", "Kyoto", "Yokohama", "Nagoya", "Sapporo", "Fukuoka", "Kobe", "Hiroshima", "Sendai"]
-                        },
+                "country_code": "JP",
+                "country_name": "Japan",
+                "cities": [
+                    "Tokyo", "Osaka", "Kyoto", "Yokohama",
+                    "Nagoya", "Sapporo", "Fukuoka", "Kobe",
+                    "Hiroshima", "Sendai"
+                ]
+            },
             {
                 "country_code": "US",
                 "country_name": "United States",
                 "cities": [
-                    "New York",
-                    "Los Angeles",
-                    "Chicago",
-                    "Houston",
-                    "San Francisco"
+                    "New York", "Los Angeles", "Chicago",
+                    "Houston", "San Francisco"
                 ]
             },
             {
                 "country_code": "GB",
                 "country_name": "United Kingdom",
                 "cities": [
-                    "London",
-                    "Manchester",
-                    "Birmingham",
-                    "Liverpool"
+                    "London", "Manchester", "Birmingham", "Liverpool"
                 ]
             },
             {
                 "country_code": "CA",
                 "country_name": "Canada",
                 "cities": [
-                    "Toronto",
-                    "Vancouver",
-                    "Montreal",
-                    "Ottawa"
+                    "Toronto", "Vancouver", "Montreal", "Ottawa"
                 ]
             },
             {
                 "country_code": "AU",
                 "country_name": "Australia",
                 "cities": [
-                    "Sydney",
-                    "Melbourne",
-                    "Brisbane",
-                    "Perth"
+                    "Sydney", "Melbourne", "Brisbane", "Perth"
                 ]
             }
         ]
     }
 
-# --------------------------------------------------
-# CSV UPLOAD
-# --------------------------------------------------
 
 # --------------------------------------------------
 # MULTI-FORMAT DATA UPLOAD
@@ -484,7 +480,7 @@ def markets():
 async def upload_csv(
     file: UploadFile = File(...),
     country_code: str = Form(...),
-    city: str = Form(...),
+    city: str = Form(""),
     user: User = Depends(current_user),
     db: Session = Depends(get_db)
 ):
@@ -500,13 +496,10 @@ async def upload_csv(
         )
 
     country_code = country_code.strip().upper()
-    city = city.strip()
+    city = (city or "").strip()
 
-    if not country_code or len(country_code) != 2:
+    if len(country_code) != 2:
         fail(422, "Select a valid country.")
-
-    if not city:
-        fail(422, "Select a city.")
 
     content = await file.read()
 
@@ -526,7 +519,6 @@ async def upload_csv(
 
     try:
         original_path.write_bytes(content)
-
         df = read_tabular_file(original_path)
 
     except ValueError as error:
@@ -551,7 +543,7 @@ async def upload_csv(
         user_id=user.id,
         file_name=Path(file.filename).name,
         country_code=country_code,
-        city=city,
+        city=city or "Multiple",
         original_path=str(original_path),
         status="uploaded"
     )
@@ -597,12 +589,14 @@ async def upload_csv(
 
 
 # --------------------------------------------------
-# CSV COLUMN MAPPING AND VALIDATION
+# COLUMN MAPPING AND VALIDATION
 # --------------------------------------------------
+
 
 class MappingBody(BaseModel):
     upload_id: str
-    mapping: dict[str, str]
+    mapping: dict[str, str | None] = Field(default_factory=dict)
+
 
 
 @router.post("/upload/mapping")
@@ -619,37 +613,94 @@ def confirm_mapping(
     if not upload:
         fail(404, "Upload not found.")
 
-    required = ["date", "store_nbr", "family", "sales"]
-
-    for field in required:
-        if not body.mapping.get(field):
-            fail(422, f"Map the required field: {field}.")
-
     try:
         source = read_tabular_file(upload.original_path)
     except Exception:
         fail(400, "Could not read uploaded file.")
 
-    allowed = required + [
-        "onpromotion",
-        "current_price",
-        "unit_cost",
-        "current_stock",
-        "lead_time_days",
-        "pack_size",
-        "supplier_name"
-    ]
+    # Match common column names used by different shops.
+    aliases = {
+        "city": [
+            "city", "town", "location", "branch_city",
+            "store_city", "shop_city"
+        ],
+        "date": [
+            "date", "sale_date", "transaction_date", "order_date"
+        ],
+        "sales": [
+            "sales", "quantity", "qty", "units_sold",
+            "quantity_sold", "sales_quantity"
+        ],
+        "family": [
+            "family", "product", "product_name",
+            "item", "item_name", "category", "sku"
+        ],
+        "store_nbr": [
+            "store_nbr", "store", "store_id",
+            "shop_id", "branch_id"
+        ],
+        "onpromotion": [
+            "onpromotion", "promotion", "discount"
+        ],
+        "current_price": [
+            "current_price", "selling_price", "price", "unit_price"
+        ],
+        "unit_cost": [
+            "unit_cost", "purchase_price", "cost", "cost_price"
+        ],
+        "current_stock": [
+            "current_stock", "stock", "stock_quantity",
+            "inventory", "available_stock"
+        ],
+        "lead_time_days": [
+            "lead_time_days", "lead_time"
+        ],
+        "pack_size": [
+            "pack_size", "package_size"
+        ],
+        "supplier_name": [
+            "supplier_name", "supplier", "vendor"
+        ]
+    }
+
+        # Case-insensitive column matching.
+    column_lookup = {
+        str(column).strip().lower(): column
+        for column in source.columns
+    }
 
     selected = {}
 
-    for field, column in body.mapping.items():
-        if field not in allowed:
+    for target, possible_names in aliases.items():
+        if target in body.mapping:
+            requested = body.mapping[target]
+
+            if requested is None or not requested.strip():
+                continue
+
+            if requested not in source.columns:
+                fail(422, f"Column '{requested}' was not found.")
+
+            selected[target] = source[requested]
             continue
 
-        if column not in source.columns:
-            fail(422, f"Column {column} not found.")
+        for alias in possible_names:
+            if alias in column_lookup:
+                selected[target] = source[column_lookup[alias]]
+                break
 
-        selected[field] = source[column]
+
+    # Date, product and sales are needed for historical ML forecasting.
+    required = ["date", "family", "sales"]
+
+    missing = [field for field in required if field not in selected]
+
+    if missing:
+        fail(
+            422,
+            "Missing forecasting columns: " + ", ".join(missing) +
+            ". Please map date, product and sales/quantity."
+        )
 
     clean = pd.DataFrame(selected)
 
@@ -661,17 +712,57 @@ def confirm_mapping(
         clean["sales"], errors="coerce"
     )
 
-    clean["store_nbr"] = pd.to_numeric(
-        clean["store_nbr"], errors="coerce"
+    clean["family"] = (
+        clean["family"].astype("string").str.strip()
     )
 
-    clean["family"] = clean["family"].astype(
-        "string"
-    ).str.strip()
+    # Preserve city values from the uploaded file.
+    # If no city column exists, use the selected upload city.
+    if "city" in clean.columns:
+        clean["city"] = (
+            clean["city"].astype("string").str.strip()
+        )
+
+        clean["city"] = clean["city"].replace("", pd.NA)
+
+        fallback_city = (
+            upload.city
+            if upload.city != "Multiple"
+            else "Unknown"
+        )
+
+        clean["city"] = clean["city"].fillna(fallback_city)
+
+    else:
+        clean["city"] = (
+            upload.city if upload.city != "Multiple" else "Unknown"
+        )
+
+    # A single-shop business does not need a store ID.
+    if "store_nbr" not in clean.columns:
+        clean["store_nbr"] = 1
+    else:
+        clean["store_nbr"] = pd.to_numeric(
+            clean["store_nbr"], errors="coerce"
+        ).fillna(1)
+
+    # Optional numerical attributes.
+    numeric_optional = [
+        "onpromotion", "current_price", "unit_cost",
+        "current_stock", "lead_time_days", "pack_size"
+    ]
+
+    for field in numeric_optional:
+        if field in clean.columns:
+            clean[field] = pd.to_numeric(
+                clean[field], errors="coerce"
+            )
 
     clean = clean.dropna(
-        subset=["date", "sales", "store_nbr", "family"]
+        subset=["date", "sales", "family", "store_nbr"]
     ).copy()
+
+    clean = clean[clean["family"] != ""]
 
     if clean.empty:
         fail(422, "No valid rows found.")
@@ -682,6 +773,13 @@ def confirm_mapping(
     clean["store_nbr"] = clean["store_nbr"].astype(int)
     clean["date"] = clean["date"].dt.strftime("%Y-%m-%d")
 
+    # Missing promotion information means no promotion.
+    if "onpromotion" not in clean.columns:
+        clean["onpromotion"] = 0
+    else:
+        clean["onpromotion"] = clean["onpromotion"].fillna(0)
+
+    
     mapped_path = Path(upload.original_path).with_name(
         f"{upload.id}_mapped.csv"
     )
@@ -692,7 +790,61 @@ def confirm_mapping(
     upload.status = "ready"
     upload.rows_accepted = len(clean)
 
+    # Sync uploaded stock snapshots into this business's inventory.
+    # Use the latest dated non-empty value for each store and product.
+    if "current_stock" in clean.columns:
+        stock_data = clean.sort_values("date").copy()
+
+        for (store_nbr, family), group in stock_data.groupby(
+            ["store_nbr", "family"]
+        ):
+            stock_values = group.dropna(subset=["current_stock"])
+
+            # Do not create or overwrite inventory without an actual
+            # stock value in the uploaded data.
+            if stock_values.empty:
+                continue
+
+            latest = stock_values.iloc[-1]
+
+            item = db.query(Inventory).filter(
+                Inventory.business_id == user.business_id,
+                Inventory.store_nbr == int(store_nbr),
+                Inventory.family == str(family)
+            ).first()
+
+            if item:
+                item.current_stock = float(latest["current_stock"])
+                item.updated_at = datetime.utcnow()
+            else:
+                item = Inventory(
+                    id=str(uuid.uuid4()),
+                    business_id=user.business_id,
+                    store_nbr=int(store_nbr),
+                    family=str(family),
+                    current_stock=float(latest["current_stock"]),
+                    unit_cost=0,
+                    selling_price=0
+                )
+                db.add(item)
+
+            # Update costs and prices only when the upload provides values.
+            if "unit_cost" in group.columns:
+                values = group.dropna(subset=["unit_cost"])
+                if not values.empty:
+                    item.unit_cost = float(
+                        values.sort_values("date").iloc[-1]["unit_cost"]
+                    )
+
+            if "current_price" in group.columns:
+                values = group.dropna(subset=["current_price"])
+                if not values.empty:
+                    item.selling_price = float(
+                        values.sort_values("date").iloc[-1]["current_price"]
+                    )
+
     db.commit()
+
 
     return {
         "status": "ready",
@@ -700,6 +852,13 @@ def confirm_mapping(
         "rows_accepted": len(clean),
         "rows_rejected": len(source) - len(clean),
         "columns": list(clean.columns),
+        "cities_detected": sorted(
+            clean["city"].dropna().unique().tolist()
+        ),
+        "optional_attributes_detected": [
+            field for field in aliases
+            if field in clean.columns
+        ],
         "message": "Business data validated successfully."
     }
 
@@ -762,11 +921,6 @@ def business_dashboard(
 
 
 # --------------------------------------------------
-# BUSINESS-SPECIFIC FORECAST
-# --------------------------------------------------
-
-
-# --------------------------------------------------
 # BUSINESS-SPECIFIC ML FORECAST
 # --------------------------------------------------
 
@@ -793,7 +947,6 @@ def business_forecast(
     result["upload_id"] = upload.id
 
     return result
-
 
 
 # --------------------------------------------------
@@ -828,6 +981,7 @@ def save_inventory(
         item.unit_cost = body.unit_cost
         item.selling_price = body.selling_price
         item.updated_at = datetime.utcnow()
+
     else:
         item = Inventory(
             id=str(uuid.uuid4()),
@@ -838,6 +992,7 @@ def save_inventory(
             unit_cost=body.unit_cost,
             selling_price=body.selling_price
         )
+
         db.add(item)
 
     db.commit()

@@ -1,24 +1,45 @@
 
 // The one place where requests are made.
+
 import {
   API_BASE_URL,
   USE_MOCK,
   MAX_UPLOAD_MB
 } from '../config.js';
 
-// Token is held in memory only.
-let accessToken = null;
+const TOKEN_STORAGE_KEY = 'optistock_access_token';
+
+function readStoredToken() {
+  try {
+    return localStorage.getItem(TOKEN_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+// Restore the token immediately when this module loads.
+let accessToken = readStoredToken();
+
 let unauthorizedHandler = null;
 
 export function setAccessToken(token) {
   accessToken = token || null;
+
+  try {
+    if (accessToken) {
+      localStorage.setItem(TOKEN_STORAGE_KEY, accessToken);
+    } else {
+      localStorage.removeItem(TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // Keep the token in memory if browser storage is unavailable.
+  }
 }
 
 export function setUnauthorizedHandler(fn) {
   unauthorizedHandler = fn;
 }
 
-// Requests that do not require authentication.
 const PUBLIC_PATHS = new Set([
   '/auth/login',
   '/auth/register',
@@ -26,42 +47,68 @@ const PUBLIC_PATHS = new Set([
   '/markets',
 ]);
 
-// Endpoints implemented by our FastAPI backend.
+// Every endpoint currently implemented by FastAPI.
 const REAL_API_PATHS = new Set([
-  // General / Favorita demo APIs
+  // Public and authentication
   '/health',
-  '/filters',
-  '/forecast',
-  '/performance',
-  '/dashboard/summary',
-
-  // Authentication
+  '/markets',
   '/auth/register',
   '/auth/login',
   '/auth/logout',
   '/auth/me',
-
-  // Markets
-  '/markets',
 
   // Uploads
   '/upload',
   '/upload/mapping',
   '/uploads',
 
-  // Business dashboard and forecasting
-  '/business/dashboard',
-  '/business/forecast',
+  // Legacy Favorita demo endpoints
+  '/filters',
+  '/forecast',
+  '/performance',
+  '/dashboard/summary',
+  '/inventory/analyze',
+  '/inventory/dead-stock',
 
-  // Inventory
+  // Business-specific endpoints
+  '/business/dashboard',
+  '/business/metrics',
+  '/business/forecast',
   '/business/inventory',
   '/business/stock-movement',
   '/business/stock-movements',
 
-  // Other existing business APIs
-  '/inventory/analyze',
-  '/inventory/dead-stock',
+  // Inventory intelligence
+  '/inventory/risk',
+  '/reorder/recommendations',
+  '/dead-stock',
+
+  // Pricing
+  '/pricing/recommendations',
+
+  // Alerts
+  '/alerts',
+
+  // Other intelligence
+  '/what-if',
+  '/suppliers',
+  '/explain',
+  '/assumptions',
+  '/users',
+  '/users/invite',
+  '/calendar',
 ]);
+
+function isRealApiPath(path) {
+  if (REAL_API_PATHS.has(path)) return true;
+
+  return (
+    /^\/reorder\/[^/]+\/decision$/.test(path) ||
+    /^\/pricing\/[^/]+\/decision$/.test(path) ||
+    /^\/alerts\/[^/]+\/read$/.test(path) ||
+    /^\/users\/[^/]+$/.test(path)
+  );
+}
 
 export class ApiError extends Error {
   constructor({ status, error_code, message, errors }) {
@@ -103,10 +150,7 @@ function toApiError(status, data) {
 
   return new ApiError({
     status,
-    error_code:
-      body.error_code ||
-      CODE_BY_STATUS[status] ||
-      'SERVER_ERROR',
+    error_code: body.error_code || CODE_BY_STATUS[status] || 'SERVER_ERROR',
     message,
     errors: body.errors,
   });
@@ -117,13 +161,7 @@ function buildUrl(path, query) {
 
   if (query) {
     for (const [key, value] of Object.entries(query)) {
-      if (
-        value === undefined ||
-        value === null ||
-        value === ''
-      ) {
-        continue;
-      }
+      if (value === undefined || value === null || value === '') continue;
 
       params.append(key, String(value));
     }
@@ -131,9 +169,7 @@ function buildUrl(path, query) {
 
   const queryString = params.toString();
 
-  return `${API_BASE_URL}${path}${
-    queryString ? `?${queryString}` : ''
-  }`;
+  return `${API_BASE_URL}${path}${queryString ? `?${queryString}` : ''}`;
 }
 
 function parseJson(text) {
@@ -152,12 +188,8 @@ function authHeader(path) {
     : {};
 }
 
-async function fetchRequest({
-  method,
-  path,
-  query,
-  body
-}) {
+
+async function fetchRequest({ method, path, query, body }) {
   const headers = {
     Accept: 'application/json',
     ...authHeader(path),
@@ -167,37 +199,44 @@ async function fetchRequest({
     headers['Content-Type'] = 'application/json';
   }
 
-  let response;
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 15000);
 
   try {
-    response = await fetch(buildUrl(path, query), {
+    const response = await fetch(buildUrl(path, query), {
       method,
       headers,
-      body:
-        body !== undefined
-          ? JSON.stringify(body)
-          : undefined,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: controller.signal,
     });
-  } catch {
-    return { status: 0, data: null };
+
+    const text = await response.text().catch(() => '');
+
+    return {
+      status: response.status,
+      data: parseJson(text),
+    };
+  } catch (error) {
+    console.error(
+      `API request failed: ${method} ${path}`,
+      error
+    );
+
+    return {
+      status: 0,
+      data: {
+        message: error.name === 'AbortError'
+          ? 'The server request timed out.'
+          : error.message || 'Unable to connect to the server.',
+      },
+    };
+  } finally {
+    clearTimeout(timeoutId);
   }
-
-  const text = await response.text().catch(() => '');
-
-  return {
-    status: response.status,
-    data: parseJson(text),
-  };
 }
 
-// Upload requests use XMLHttpRequest for progress reporting.
-// Do not manually set Content-Type for FormData.
-function xhrUpload({
-  method,
-  path,
-  formData,
-  onUploadProgress
-}) {
+
+function xhrUpload({ method, path, formData, onUploadProgress }) {
   return new Promise((resolve) => {
     const xhr = new XMLHttpRequest();
 
@@ -206,54 +245,34 @@ function xhrUpload({
     const auth = authHeader(path);
 
     if (auth.Authorization) {
-      xhr.setRequestHeader(
-        'Authorization',
-        auth.Authorization
-      );
+      xhr.setRequestHeader('Authorization', auth.Authorization);
     }
 
     xhr.setRequestHeader('Accept', 'application/json');
 
     xhr.upload.onprogress = (event) => {
-      if (
-        event.lengthComputable &&
-        onUploadProgress
-      ) {
+      if (event.lengthComputable && onUploadProgress) {
         onUploadProgress(
-          Math.round(
-            (event.loaded / event.total) * 100
-          )
+          Math.round((event.loaded / event.total) * 100)
         );
       }
     };
 
-    xhr.onload = () => {
-      resolve({
-        status: xhr.status,
-        data: parseJson(xhr.responseText),
-      });
-    };
+    xhr.onload = () => resolve({
+      status: xhr.status,
+      data: parseJson(xhr.responseText),
+    });
 
-    xhr.onerror = () => {
-      resolve({
-        status: 0,
-        data: null
-      });
-    };
+    xhr.onerror = () => resolve({
+      status: 0,
+      data: null
+    });
 
     xhr.send(formData);
   });
 }
 
-/**
- * Sends a request to either the mock server
- * or the real FastAPI backend.
- */
-export async function request(
-  method,
-  path,
-  options = {}
-) {
+export async function request(method, path, options = {}) {
   const {
     query,
     body,
@@ -261,15 +280,12 @@ export async function request(
     onUploadProgress
   } = options;
 
-  const useRealApi =
-    !USE_MOCK && REAL_API_PATHS.has(path);
+  const useRealApi = !USE_MOCK && isRealApiPath(path);
 
   let result;
 
   if (!useRealApi) {
-    const { mockRequest } = await import(
-      '../mocks/server.js'
-    );
+    const { mockRequest } = await import('../mocks/server.js');
 
     result = await mockRequest({
       method,
@@ -278,10 +294,9 @@ export async function request(
       body,
       formData,
       onUploadProgress,
-      token: PUBLIC_PATHS.has(path)
-        ? null
-        : accessToken,
+      token: PUBLIC_PATHS.has(path) ? null : accessToken,
     });
+
   } else if (formData) {
     result = await xhrUpload({
       method,
@@ -289,12 +304,13 @@ export async function request(
       formData,
       onUploadProgress,
     });
+
   } else {
     result = await fetchRequest({
       method,
       path,
       query,
-      body,
+      body
     });
   }
 
@@ -353,7 +369,7 @@ export function errorMessage(error) {
 
     case 415:
       return error.message ||
-        'Supported files: CSV, XLSX, XLS, JSON and TSV.';
+        'Supported files: CSV, XLSX, XLS and TSV.';
 
     case 429:
       return 'Too many requests at once. Please wait a moment and try again.';
@@ -372,11 +388,7 @@ export function fieldErrors(error) {
 
   if (error instanceof ApiError) {
     for (const item of error.errors) {
-      if (
-        item &&
-        item.field &&
-        !output[item.field]
-      ) {
+      if (item && item.field && !output[item.field]) {
         output[item.field] = item.message;
       }
     }
@@ -387,8 +399,4 @@ export function fieldErrors(error) {
 
 export const isRetryable = (error) =>
   error instanceof ApiError &&
-  (
-    error.status === 0 ||
-    error.status >= 500 ||
-    error.status === 429
-  );
+  (error.status === 0 || error.status >= 500 || error.status === 429);

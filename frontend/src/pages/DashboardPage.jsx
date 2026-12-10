@@ -15,10 +15,18 @@ export default function DashboardPage() {
   const { effective } = useFilters();
   const { store_nbr, family } = effective;
 
+  // Existing ML forecast and performance data.
   const result = useApi(
     () => api.getDashboardSummary({ store_nbr, family }),
     [store_nbr, family],
     { enabled: store_nbr !== '' && family !== '' }
+  );
+
+  // New business-specific inventory intelligence.
+  const metrics = useApi(
+    () => api.getBusinessMetrics(),
+    [],
+    { enabled: true }
   );
 
   return (
@@ -37,6 +45,9 @@ export default function DashboardPage() {
         {(data) => (
           <DashboardBody
             data={data}
+            metrics={metrics.data}
+            metricsLoading={metrics.loading}
+            metricsError={metrics.error}
             store_nbr={store_nbr}
             family={family}
           />
@@ -46,8 +57,17 @@ export default function DashboardPage() {
   );
 }
 
-function DashboardBody({ data, store_nbr, family }) {
+function DashboardBody({
+  data,
+  metrics,
+  metricsLoading,
+  metricsError,
+  store_nbr,
+  family
+}) {
   const k = data.kpis || {};
+  const businessKpis = metrics?.kpis || {};
+  const availability = metrics?.availability || {};
 
   const series = Array.isArray(data.forecast_series)
     ? data.forecast_series
@@ -89,6 +109,17 @@ function DashboardBody({ data, store_nbr, family }) {
       ? 'Not connected'
       : formatter(value);
 
+  const businessValue = (value, isAvailable) => {
+    if (metricsLoading) return 'Loading...';
+    if (metricsError) return 'Unavailable';
+    if (!isAvailable || value === null || value === undefined) {
+      return 'Not connected';
+    }
+    return formatNumber(value);
+  };
+
+  const riskCounts = metrics?.kpis || {};
+
   return (
     <div className="stack-24">
 
@@ -106,25 +137,38 @@ function DashboardBody({ data, store_nbr, family }) {
 
         <KpiCard
           label="Stockout risk"
-          value={available(k.stockout_risk_items, formatNumber)}
-          sub="Requires current stock records"
+          value={businessValue(
+            businessKpis.stockout_risk_items,
+            availability.stockout_calculation_available
+          )}
+          sub="Business inventory and forecast"
         />
 
         <KpiCard
           label="Overstock risk"
-          value={available(k.overstock_risk_items, formatNumber)}
-          sub="Requires current stock records"
+          value={businessValue(
+            businessKpis.overstock_risk_items,
+            availability.overstock_calculation_available
+          )}
+          sub="Stock coverage above threshold"
         />
 
         <KpiCard
           label="Dead stock"
-          value={available(k.dead_stock_items, formatNumber)}
-          sub="Requires inventory records"
+          value={businessValue(
+            businessKpis.dead_stock_items,
+            availability.dead_stock_calculation_available
+          )}
+          sub="Unsold stock based on uploaded sales history"
         />
 
         <KpiCard
           label="Pending decisions"
-          value={available(k.pending_decisions, formatNumber)}
+          value={metricsLoading
+            ? 'Loading...'
+            : metricsError
+              ? 'Unavailable'
+              : formatNumber(businessKpis.pending_decisions ?? 0)}
           sub="Reorder and pricing decisions"
         />
 
@@ -163,8 +207,9 @@ function DashboardBody({ data, store_nbr, family }) {
           )}
 
           <p className="small muted">
-            Historical sales and forecast values use the Favorita sample
-            dataset. They are not live business inventory figures.
+            Historical sales and forecasts use the Favorita sample
+            dataset. Business inventory KPIs use the authenticated
+            business upload.
           </p>
 
         </section>
@@ -184,7 +229,7 @@ function DashboardBody({ data, store_nbr, family }) {
             <EmptyState
               icon="info"
               title="Live alerts not connected yet"
-              text="Alerts will be available after business inventory data is connected."
+              text="Alerts will be available after alert generation is connected."
             />
 
           </section>
@@ -195,11 +240,29 @@ function DashboardBody({ data, store_nbr, family }) {
               Items by risk level
             </h2>
 
-            <p className="muted small">
-              Inventory risk counts are not available yet.
-              Uploading and processing current stock records is
-              required before these figures can be calculated.
-            </p>
+            {metricsLoading ? (
+              <p className="muted small">Loading inventory risk...</p>
+            ) : metricsError ? (
+              <p className="muted small">
+                Could not load business inventory risk.
+              </p>
+            ) : !availability.stockout_calculation_available ? (
+              <p className="muted small">
+                Upload valid inventory stock and sales history to calculate risk.
+              </p>
+            ) : (
+              <div className="stack-8">
+                <p className="small">
+                  High risk: {formatNumber(riskCounts.high_stockout_risk_items ?? 0)}
+                </p>
+                <p className="small">
+                  Medium risk: {formatNumber(riskCounts.medium_stockout_risk_items ?? 0)}
+                </p>
+                <p className="small">
+                  Low risk: {formatNumber(riskCounts.low_stock_risk_items ?? 0)}
+                </p>
+              </div>
+            )}
 
             <Link to="/inventory" className="link-btn">
               Open inventory risk <Icon name="right" />

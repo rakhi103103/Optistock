@@ -48,23 +48,38 @@ export default function UploadPage() {
   };
 
   const pickFile = async (f) => {
-    resetAfterFile();
-    setColumns([]);
-    setFile(null);
-    const err = validateUploadFile(f, MAX_UPLOAD_MB);
-    if (err) {
-      setFileError(err);
-      return;
-    }
+  resetAfterFile();
+  setColumns([]);
+  setFile(null);
+  setFileError(null);
+
+  const err = validateUploadFile(f, MAX_UPLOAD_MB);
+
+  if (err) {
+    setFileError(err);
+    return;
+  }
+
+  try {
     const info = await inspectCsv(f);
+
     if (info.error) {
       setFileError(info.error);
       return;
     }
-    setFileError(null);
+
+    if (!info.columns || info.columns.length === 0) {
+      setFileError('No columns were found in this file.');
+      return;
+    }
+
     setFile(f);
     setColumns(info.columns);
-  };
+  } catch (error) {
+    console.error('File inspection failed:', error);
+    setFileError('Could not inspect this CSV file. Please check its contents.');
+  }
+};
 
   const onDrop = (e) => {
     e.preventDefault();
@@ -79,28 +94,69 @@ export default function UploadPage() {
   };
 
   const upload = async () => {
-    const mErr = {};
-    if (!country) mErr.country_code = 'Please choose a country.';
-    if (!city) mErr.city = 'Please choose a city.';
-    else if (!cities.includes(city)) mErr.city = 'Please choose a city in the selected country.';
-    setMarketErrors(mErr);
-    const fErr = validateUploadFile(file, MAX_UPLOAD_MB);
-    if (fErr) setFileError(fErr);
-    if (Object.keys(mErr).length || fErr || uploading) return;
+  const mErr = {};
 
-    resetAfterFile();
-    setProgress(0);
+  if (!country) {
+    mErr.country_code = 'Please choose a country.';
+  }
+
+  if (city && !cities.includes(city)) {
+    mErr.city = 'Please choose a city in the selected country.';
+  }
+
+  setMarketErrors(mErr);
+
+  const fErr = validateUploadFile(file, MAX_UPLOAD_MB);
+
+  if (fErr) {
+    setFileError(fErr);
+  }
+
+  if (Object.keys(mErr).length || fErr || uploading) {
+    return;
+  }
+
+  resetAfterFile();
+  setProgress(0);
+
+  
     try {
       const res = await api.uploadFile({ file, country_code: country, city }, setProgress);
       setReport(res);
       setSelectedCity(city);
       // Pre-fill mapping from columns_detected, keeping only columns that exist in the file.
-      const detected = res?.columns_detected || {};
-      const next = {};
-      for (const f of [...REQUIRED_UPLOAD_FIELDS, ...OPTIONAL_UPLOAD_FIELDS]) {
-        next[f] = detected[f] && columns.includes(detected[f]) ? detected[f] : null;
-      }
-      setMapping(next);
+      
+// columns_detected is an array of column names, not an object.
+const detected = Array.isArray(res?.columns_detected)
+  ? res.columns_detected
+  : [];
+
+const aliases = {
+  date: ['date', 'sale_date', 'transaction_date', 'order_date'],
+  store_nbr: ['store_nbr', 'store', 'store_id', 'shop_id', 'branch_id'],
+  family: ['family', 'product', 'product_name', 'item', 'item_name', 'category', 'sku'],
+  sales: ['sales', 'quantity', 'qty', 'units_sold', 'quantity_sold', 'sales_quantity'],
+  onpromotion: ['onpromotion', 'promotion', 'discount'],
+  current_price: ['current_price', 'selling_price', 'price', 'unit_price'],
+  unit_cost: ['unit_cost', 'purchase_price', 'cost', 'cost_price'],
+  current_stock: ['current_stock', 'stock', 'stock_quantity', 'inventory', 'available_stock'],
+  lead_time_days: ['lead_time_days', 'lead_time'],
+  pack_size: ['pack_size', 'package_size'],
+  supplier_name: ['supplier_name', 'supplier', 'vendor'],
+};
+
+const next = {};
+
+for (const field of [...REQUIRED_UPLOAD_FIELDS, ...OPTIONAL_UPLOAD_FIELDS]) {
+  const match = detected.find((column) =>
+    aliases[field]?.includes(String(column).trim().toLowerCase())
+  );
+
+  next[field] = match || null;
+}
+
+setMapping(next);
+
     } catch (err) {
       setMarketErrors(fieldErrors(err));
       if (err instanceof ApiError && (err.status === 413 || err.status === 415)) setFileError(errorMessage(err));
@@ -154,29 +210,39 @@ export default function UploadPage() {
           <span className="step-num small-num">1</span> Market and file
         </h2>
         <div className="grid-2">
-          <SelectField
-            label="Country"
-            value={country}
-            onChange={(e) => {
-              setCountry(e.target.value);
-              setCity('');
-            }}
-            placeholder="Choose a country"
-            options={markets.map((m) => ({ value: m.country_code, label: m.country_name }))}
-            error={marketErrors.country_code}
-            required
-          />
-          <SelectField
-            label="City"
-            value={city}
-            onChange={(e) => setCity(e.target.value)}
-            disabled={!country}
-            placeholder={country ? 'Choose a city' : 'Choose a country first'}
-            options={cities.map((c) => ({ value: c, label: c }))}
-            error={marketErrors.city}
-            required
-          />
-        </div>
+  <SelectField
+    label="Country"
+    value={country}
+    onChange={(e) => {
+      setCountry(e.target.value);
+      setCity('');
+      setMarketErrors({});
+    }}
+    placeholder="Choose a country"
+    options={markets.map((m) => ({
+      value: m.country_code,
+      label: m.country_name,
+    }))}
+    error={marketErrors.country_code}
+    required
+  />
+
+  <SelectField
+    label="City"
+    value={city}
+    onChange={(e) => {
+      setCity(e.target.value);
+      setMarketErrors({});
+    }}
+    disabled={!country}
+    placeholder={country ? 'Choose a city (optional)' : 'Choose a country first'}
+    options={cities.map((c) => ({
+      value: c,
+      label: c,
+    }))}
+    error={marketErrors.city}
+  />
+</div>
 
         <div
           className={`dropzone ${dragOver ? 'is-over' : ''} ${fileError ? 'has-error' : ''}`}
@@ -233,7 +299,7 @@ export default function UploadPage() {
         )}
         {uploadError && <FormError message={errorMessage(uploadError)} />}
         <div>
-          <button type="button" className="btn btn-primary" onClick={upload} disabled={!file || uploading}>
+          <button type="button" className="btn btn-primary" onClick={upload} disabled={!file || !country || uploading}>
             {uploading ? 'Uploading...' : report ? 'Upload again' : 'Upload and check'}
           </button>
         </div>
