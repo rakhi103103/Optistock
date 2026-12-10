@@ -38,3 +38,6 @@ data/optistock.db
 __pycache__/
 *.pyc
 
+data/uploads/
+data/processed/
+data/optistock.db
