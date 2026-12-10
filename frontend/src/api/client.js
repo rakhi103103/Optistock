@@ -58,10 +58,13 @@ const REAL_API_PATHS = new Set([
   '/auth/me',
 
   // Uploads
+  // Uploads
+  // Uploads
   '/upload',
+  '/upload/folder',
   '/upload/mapping',
+  '/upload/combine',
   '/uploads',
-
   // Legacy Favorita demo endpoints
   '/filters',
   '/forecast',
@@ -103,6 +106,7 @@ function isRealApiPath(path) {
   if (REAL_API_PATHS.has(path)) return true;
 
   return (
+    /^\/upload\/dataset\/[^/]+(?:\/mapping|\/process)?$/.test(path) ||
     /^\/reorder\/[^/]+\/decision$/.test(path) ||
     /^\/pricing\/[^/]+\/decision$/.test(path) ||
     /^\/alerts\/[^/]+\/read$/.test(path) ||
@@ -189,7 +193,7 @@ function authHeader(path) {
 }
 
 
-async function fetchRequest({ method, path, query, body }) {
+async function fetchRequest({ method, path, query, body,timeoutMs = 15000 }) {
   const headers = {
     Accept: 'application/json',
     ...authHeader(path),
@@ -200,7 +204,7 @@ async function fetchRequest({ method, path, query, body }) {
   }
 
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 15000);
+ const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
     const response = await fetch(buildUrl(path, query), {
@@ -277,7 +281,8 @@ export async function request(method, path, options = {}) {
     query,
     body,
     formData,
-    onUploadProgress
+    onUploadProgress,
+    timeoutMs
   } = options;
 
   const useRealApi = !USE_MOCK && isRealApiPath(path);
@@ -310,7 +315,8 @@ export async function request(method, path, options = {}) {
       method,
       path,
       query,
-      body
+      body,
+      timeoutMs
     });
   }
 

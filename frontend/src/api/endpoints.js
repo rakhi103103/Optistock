@@ -28,8 +28,48 @@ export function uploadFile({ file, country_code, city }, onUploadProgress) {
   });
 }
 
+// Folder-based dataset upload
+export function uploadFolder({ files, country_code, city }) {
+  const formData = new FormData();
+
+  files.forEach((file) => {
+    formData.append('files', file);
+  });
+
+  formData.append('country_code', country_code);
+  formData.append('city', city || '');
+
+  return request('POST', '/upload/folder', { formData });
+}
+
+// Review uploaded dataset
+export const reviewDataset = (datasetId) =>
+  request('GET', `/upload/dataset/${id(datasetId)}`, {
+    timeoutMs: 120000,
+  });
+
+// Map files according to their detected types
+export const mapDatasetFiles = (datasetId) =>
+  request('POST', `/upload/dataset/${id(datasetId)}/mapping`, {
+    timeoutMs: 120000,
+  });
+
+// Process the validated sales files
+export const processDataset = (datasetId) =>
+  request('POST', `/upload/dataset/${id(datasetId)}/process`, {
+    timeoutMs: 120000,
+  });
+
+
 export const confirmMapping = (body) =>
   request('POST', '/upload/mapping', { body });
+
+
+export const combineUploads = (upload_ids) =>
+  request('POST', '/upload/combine', {
+    body: { upload_ids },
+  });
+
 
 // Data
 export const getDashboardSummary = (query) =>
