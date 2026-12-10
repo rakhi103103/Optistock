@@ -1,4 +1,4 @@
-# Data (too big for GitHub; download from Kaggle instead)
+# Data
 data/sample/*.csv
 data/*.csv
 *.zip
@@ -13,7 +13,7 @@ env/
 # Notebooks
 .ipynb_checkpoints/
 
-# Secrets (never upload these)
+# Secrets 
 .env
 
 # Editor and OS files
@@ -24,6 +24,17 @@ Thumbs.db
 # Saved models (can be large; add later if small)
 *.pkl
 *.joblib
+# Uploaded business datasets
+data/uploads/
 
-# Your private notes (optional, remove this line if you want them public)
-*.docx
+# Processed business datasets
+data/processed/
+
+# Local database
+data/optistock.db
+
+# Python environment
+.venv/
+__pycache__/
+*.pyc
+
