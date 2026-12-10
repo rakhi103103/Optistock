@@ -24,13 +24,18 @@ export function AppDataProvider({ children }) {
   } = useApi(
     async () => {
       // Load filters from the actual FastAPI backend.
-      const filters = await api.getFilters();
+     const [filters, marketsResponse] = await Promise.all([
+  api.getFilters(),
+  api.getMarkets(),
+]);
 
-      return {
-        markets: [],
-        filters,
-        assumptions: DEFAULT_ASSUMPTIONS,
-      };
+return {
+  markets: Array.isArray(marketsResponse?.markets)
+    ? marketsResponse.markets
+    : [],
+  filters,
+  assumptions: DEFAULT_ASSUMPTIONS,
+};
     },
     []
   );

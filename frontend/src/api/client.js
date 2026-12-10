@@ -1,6 +1,10 @@
 
 // The one place where requests are made.
-import { API_BASE_URL, USE_MOCK, MAX_UPLOAD_MB } from '../config.js';
+import {
+  API_BASE_URL,
+  USE_MOCK,
+  MAX_UPLOAD_MB
+} from '../config.js';
 
 // Token is held in memory only.
 let accessToken = null;
@@ -14,25 +18,55 @@ export function setUnauthorizedHandler(fn) {
   unauthorizedHandler = fn;
 }
 
-// These requests never carry the token.
+// Requests that do not require authentication.
 const PUBLIC_PATHS = new Set([
   '/auth/login',
   '/auth/register',
   '/health',
+  '/markets',
 ]);
 
-// These endpoints are currently implemented by our FastAPI backend.
+// Endpoints implemented by our FastAPI backend.
 const REAL_API_PATHS = new Set([
+  // General / Favorita demo APIs
   '/health',
   '/filters',
   '/forecast',
   '/performance',
   '/dashboard/summary',
+
+  // Authentication
+  '/auth/register',
+  '/auth/login',
+  '/auth/logout',
+  '/auth/me',
+
+  // Markets
+  '/markets',
+
+  // Uploads
+  '/upload',
+  '/upload/mapping',
+  '/uploads',
+
+  // Business dashboard and forecasting
+  '/business/dashboard',
+  '/business/forecast',
+
+  // Inventory
+  '/business/inventory',
+  '/business/stock-movement',
+  '/business/stock-movements',
+
+  // Other existing business APIs
+  '/inventory/analyze',
+  '/inventory/dead-stock',
 ]);
 
 export class ApiError extends Error {
   constructor({ status, error_code, message, errors }) {
     super(message || 'Request failed');
+
     this.name = 'ApiError';
     this.status = status;
     this.error_code = error_code;
@@ -42,23 +76,38 @@ export class ApiError extends Error {
 
 const CODE_BY_STATUS = {
   400: 'VALIDATION_ERROR',
-  422: 'VALIDATION_ERROR',
   401: 'UNAUTHENTICATED',
   403: 'FORBIDDEN',
   404: 'NOT_FOUND',
   409: 'CONFLICT',
   413: 'FILE_TOO_LARGE',
   415: 'UNSUPPORTED_FILE_TYPE',
+  422: 'VALIDATION_ERROR',
   429: 'RATE_LIMITED',
 };
 
 function toApiError(status, data) {
   const body = data && typeof data === 'object' ? data : {};
 
+  let message = '';
+
+  if (typeof body.message === 'string') {
+    message = body.message;
+  } else if (typeof body.detail === 'string') {
+    message = body.detail;
+  } else if (Array.isArray(body.detail)) {
+    message = body.detail
+      .map(item => item.msg || 'Invalid input')
+      .join('. ');
+  }
+
   return new ApiError({
     status,
-    error_code: body.error_code || CODE_BY_STATUS[status] || 'SERVER_ERROR',
-    message: typeof body.message === 'string' ? body.message : '',
+    error_code:
+      body.error_code ||
+      CODE_BY_STATUS[status] ||
+      'SERVER_ERROR',
+    message,
     errors: body.errors,
   });
 }
@@ -68,14 +117,23 @@ function buildUrl(path, query) {
 
   if (query) {
     for (const [key, value] of Object.entries(query)) {
-      if (value === undefined || value === null || value === '') continue;
+      if (
+        value === undefined ||
+        value === null ||
+        value === ''
+      ) {
+        continue;
+      }
+
       params.append(key, String(value));
     }
   }
 
   const queryString = params.toString();
 
-  return `${API_BASE_URL}${path}${queryString ? `?${queryString}` : ''}`;
+  return `${API_BASE_URL}${path}${
+    queryString ? `?${queryString}` : ''
+  }`;
 }
 
 function parseJson(text) {
@@ -94,7 +152,12 @@ function authHeader(path) {
     : {};
 }
 
-async function fetchRequest({ method, path, query, body }) {
+async function fetchRequest({
+  method,
+  path,
+  query,
+  body
+}) {
   const headers = {
     Accept: 'application/json',
     ...authHeader(path),
@@ -110,7 +173,10 @@ async function fetchRequest({ method, path, query, body }) {
     response = await fetch(buildUrl(path, query), {
       method,
       headers,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
+      body:
+        body !== undefined
+          ? JSON.stringify(body)
+          : undefined,
     });
   } catch {
     return { status: 0, data: null };
@@ -125,7 +191,13 @@ async function fetchRequest({ method, path, query, body }) {
 }
 
 // Upload requests use XMLHttpRequest for progress reporting.
-function xhrUpload({ method, path, formData, onUploadProgress }) {
+// Do not manually set Content-Type for FormData.
+function xhrUpload({
+  method,
+  path,
+  formData,
+  onUploadProgress
+}) {
   return new Promise((resolve) => {
     const xhr = new XMLHttpRequest();
 
@@ -134,15 +206,23 @@ function xhrUpload({ method, path, formData, onUploadProgress }) {
     const auth = authHeader(path);
 
     if (auth.Authorization) {
-      xhr.setRequestHeader('Authorization', auth.Authorization);
+      xhr.setRequestHeader(
+        'Authorization',
+        auth.Authorization
+      );
     }
 
     xhr.setRequestHeader('Accept', 'application/json');
 
     xhr.upload.onprogress = (event) => {
-      if (event.lengthComputable && onUploadProgress) {
+      if (
+        event.lengthComputable &&
+        onUploadProgress
+      ) {
         onUploadProgress(
-          Math.round((event.loaded / event.total) * 100)
+          Math.round(
+            (event.loaded / event.total) * 100
+          )
         );
       }
     };
@@ -155,7 +235,10 @@ function xhrUpload({ method, path, formData, onUploadProgress }) {
     };
 
     xhr.onerror = () => {
-      resolve({ status: 0, data: null });
+      resolve({
+        status: 0,
+        data: null
+      });
     };
 
     xhr.send(formData);
@@ -163,11 +246,20 @@ function xhrUpload({ method, path, formData, onUploadProgress }) {
 }
 
 /**
- * Sends a request to either the mock server or the real backend.
- * Real API is used only for endpoints that currently exist.
+ * Sends a request to either the mock server
+ * or the real FastAPI backend.
  */
-export async function request(method, path, options = {}) {
-  const { query, body, formData, onUploadProgress } = options;
+export async function request(
+  method,
+  path,
+  options = {}
+) {
+  const {
+    query,
+    body,
+    formData,
+    onUploadProgress
+  } = options;
 
   const useRealApi =
     !USE_MOCK && REAL_API_PATHS.has(path);
@@ -175,7 +267,9 @@ export async function request(method, path, options = {}) {
   let result;
 
   if (!useRealApi) {
-    const { mockRequest } = await import('../mocks/server.js');
+    const { mockRequest } = await import(
+      '../mocks/server.js'
+    );
 
     result = await mockRequest({
       method,
@@ -184,7 +278,9 @@ export async function request(method, path, options = {}) {
       body,
       formData,
       onUploadProgress,
-      token: PUBLIC_PATHS.has(path) ? null : accessToken,
+      token: PUBLIC_PATHS.has(path)
+        ? null
+        : accessToken,
     });
   } else if (formData) {
     result = await xhrUpload({
@@ -249,13 +345,15 @@ export function errorMessage(error) {
         'We could not find what you were looking for.';
 
     case 409:
-      return 'This item was already decided. We refreshed it so you can see its current status.';
+      return error.message ||
+        'This item already exists. Please check its current status.';
 
     case 413:
       return `This file is larger than the ${MAX_UPLOAD_MB} MB limit. Please choose a smaller file.`;
 
     case 415:
-      return 'Only CSV files are accepted. Please choose a .csv file.';
+      return error.message ||
+        'Supported files: CSV, XLSX, XLS, JSON and TSV.';
 
     case 429:
       return 'Too many requests at once. Please wait a moment and try again.';
@@ -264,7 +362,8 @@ export function errorMessage(error) {
       return 'We could not reach the server. Please check your connection and try again.';
 
     default:
-      return 'Something went wrong on our side. Please try again.';
+      return error.message ||
+        'Something went wrong on our side. Please try again.';
   }
 }
 
@@ -273,7 +372,11 @@ export function fieldErrors(error) {
 
   if (error instanceof ApiError) {
     for (const item of error.errors) {
-      if (item && item.field && !output[item.field]) {
+      if (
+        item &&
+        item.field &&
+        !output[item.field]
+      ) {
         output[item.field] = item.message;
       }
     }
@@ -284,4 +387,8 @@ export function fieldErrors(error) {
 
 export const isRetryable = (error) =>
   error instanceof ApiError &&
-  (error.status === 0 || error.status >= 500 || error.status === 429);
+  (
+    error.status === 0 ||
+    error.status >= 500 ||
+    error.status === 429
+  );

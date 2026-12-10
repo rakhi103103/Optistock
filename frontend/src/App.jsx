@@ -1,10 +1,15 @@
+
 import { Routes, Route } from 'react-router-dom';
+
 import { AuthProvider, useAuth } from './auth/AuthContext.jsx';
 import { RequireAuth, RequireRole, PublicOnly } from './auth/guards.jsx';
+import RequireBusinessData from './auth/RequireBusinessData.jsx';
+
 import { ToastProvider } from './context/ToastContext.jsx';
 import { AppDataProvider } from './context/AppDataContext.jsx';
 import { FiltersProvider } from './context/FiltersContext.jsx';
 import { ScenarioProvider } from './context/ScenarioContext.jsx';
+
 import AppLayout from './components/layout/AppLayout.jsx';
 import { ROUTE_ROLES } from './navigation.js';
 
@@ -41,17 +46,16 @@ const PAGES = {
   '/upload': UploadPage,
 };
 
-/**
- * Everything that belongs to one login. Keyed by the session, so logging out
- * throws away cached data, filters and saved scenarios.
- */
 function SessionScope() {
   const { sessionKey } = useAuth();
+
   return (
     <AppDataProvider key={sessionKey}>
       <FiltersProvider>
         <ScenarioProvider>
-          <AppLayout />
+          <RequireBusinessData>
+            <AppLayout />
+          </RequireBusinessData>
         </ScenarioProvider>
       </FiltersProvider>
     </AppDataProvider>
@@ -60,17 +64,50 @@ function SessionScope() {
 
 function AppRoutes() {
   const { user } = useAuth();
+
   return (
     <Routes>
-      <Route path="/login" element={<PublicOnly><LoginPage /></PublicOnly>} />
-      <Route path="/register" element={<PublicOnly><RegisterPage /></PublicOnly>} />
-      {/* Visitors see the homepage at "/"; logged-in users see the dashboard. */}
+      <Route
+        path="/login"
+        element={
+          <PublicOnly>
+            <LoginPage />
+          </PublicOnly>
+        }
+      />
+
+      <Route
+        path="/register"
+        element={
+          <PublicOnly>
+            <RegisterPage />
+          </PublicOnly>
+        }
+      />
+
       {!user && <Route path="/" element={<HomePage />} />}
-      <Route element={<RequireAuth><SessionScope /></RequireAuth>}>
+
+      <Route
+        element={
+          <RequireAuth>
+            <SessionScope />
+          </RequireAuth>
+        }
+      >
         <Route index element={<DashboardPage />} />
+
         {Object.entries(PAGES).map(([path, Page]) => (
-          <Route key={path} path={path} element={<RequireRole roles={ROUTE_ROLES[path]}><Page /></RequireRole>} />
+          <Route
+            key={path}
+            path={path}
+            element={
+              <RequireRole roles={ROUTE_ROLES[path]}>
+                <Page />
+              </RequireRole>
+            }
+          />
         ))}
+
         <Route path="*" element={<NotFoundPage />} />
       </Route>
     </Routes>

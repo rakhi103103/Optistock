@@ -1,4 +1,4 @@
-
+from api.intelligence import router as intelligence_router
 import json
 import os
 from datetime import datetime, timezone
@@ -9,7 +9,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
-
+from api.saas import router as saas_router
 from src.forecasting.metrics import mae, wape
 
 
@@ -884,3 +884,6 @@ def dead_stock(
             "Inventory records are needed for confirmation."
         )
     }
+# Register authentication, business and upload routes
+app.include_router(saas_router)
+app.include_router(intelligence_router)

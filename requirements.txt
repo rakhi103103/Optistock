@@ -8,3 +8,5 @@ sqlalchemy
 python-multipart
 pwdlib[argon2]
 PyJWT
+openpyxl
+xlrd

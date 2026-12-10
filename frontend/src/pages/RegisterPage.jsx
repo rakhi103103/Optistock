@@ -1,3 +1,4 @@
+
 import { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import AuthLayout from './AuthLayout.jsx';
@@ -8,46 +9,104 @@ import { validateRegister, passwordChecks } from '../utils/validation.js';
 import { errorMessage, fieldErrors } from '../api/client.js';
 import * as api from '../api/endpoints.js';
 
-const EMPTY = { full_name: '', email: '', password: '', confirm_password: '', retailer_name: '', country_code: '' };
+const EMPTY = {
+  full_name: '',
+  email: '',
+  password: '',
+  confirm_password: '',
+  retailer_name: '',
+  country_code: '',
+};
 
 export default function RegisterPage() {
   const { register } = useAuth();
   const navigate = useNavigate();
+
   const [values, setValues] = useState(EMPTY);
   const [errors, setErrors] = useState({});
   const [formError, setFormError] = useState(null);
   const [busy, setBusy] = useState(false);
-  const [markets, setMarkets] = useState([]);
-  const [marketsError, setMarketsError] = useState(null);
 
-  // The brief lists /markets as "any logged in". Before login it may answer 401; then
-  // the user types a country code instead (see README, contract question).
+  const [markets, setMarkets] = useState([]);
+  const [marketsLoaded, setMarketsLoaded] = useState(false);
+  const [marketsError, setMarketsError] = useState(false);
+
   useEffect(() => {
-    api
-      .getMarkets()
-      .then((d) => setMarkets(Array.isArray(d?.markets) ? d.markets : []))
-      .catch(() => setMarketsError(true));
+    let active = true;
+
+    api.getMarkets()
+      .then((data) => {
+        if (!active) return;
+
+        const availableMarkets = Array.isArray(data?.markets)
+          ? data.markets
+          : [];
+
+        setMarkets(availableMarkets);
+        setMarketsError(availableMarkets.length === 0);
+      })
+      .catch(() => {
+        if (!active) return;
+        setMarketsError(true);
+      })
+      .finally(() => {
+        if (active) setMarketsLoaded(true);
+      });
+
+    return () => {
+      active = false;
+    };
   }, []);
 
-  const change = (e) => setValues((v) => ({ ...v, [e.target.name]: e.target.value }));
+  const change = (e) => {
+    const { name, value } = e.target;
+
+    setValues((previous) => ({
+      ...previous,
+      [name]: name === 'country_code' ? value.toUpperCase() : value,
+    }));
+  };
+
   const checks = passwordChecks(values.password);
 
   const submit = async (e) => {
     e.preventDefault();
+
     if (busy) return;
-    const errs = validateRegister(values, markets);
-    setErrors(errs);
+
+    const validationErrors = validateRegister(values, markets);
+
+    setErrors(validationErrors);
     setFormError(null);
-    if (Object.keys(errs).length) return;
+
+    if (Object.keys(validationErrors).length > 0) return;
+
     setBusy(true);
+
     try {
-      const { confirm_password, ...body } = values; // checked in the frontend only
-      const user = await register({ ...body, full_name: body.full_name.trim(), email: body.email.trim(), retailer_name: body.retailer_name.trim() });
-      if (user) navigate('/upload', { replace: true });
-      else navigate('/login', { replace: true, state: { message: 'Your account is ready. Please log in.' } });
-    } catch (err) {
-      setErrors(fieldErrors(err));
-      setFormError(errorMessage(err));
+      const { confirm_password, ...body } = values;
+
+      const user = await register({
+        ...body,
+        full_name: body.full_name.trim(),
+        email: body.email.trim(),
+        retailer_name: body.retailer_name.trim(),
+        country_code: body.country_code.trim().toUpperCase(),
+      });
+
+      if (user) {
+        navigate('/upload', { replace: true });
+      } else {
+        navigate('/login', {
+          replace: true,
+          state: {
+            message: 'Your account is ready. Please log in.',
+          },
+        });
+      }
+    } catch (error) {
+      setErrors(fieldErrors(error));
+      setFormError(errorMessage(error));
       setBusy(false);
     }
   };
@@ -64,8 +123,30 @@ export default function RegisterPage() {
     >
       <form onSubmit={submit} noValidate className="form">
         <FormError message={formError} />
-        <TextField label="Your name" name="full_name" autoComplete="name" value={values.full_name} onChange={change} error={errors.full_name} maxLength={80} required />
-        <TextField label="Email" name="email" type="email" autoComplete="email" value={values.email} onChange={change} error={errors.email} maxLength={254} required />
+
+        <TextField
+          label="Your name"
+          name="full_name"
+          autoComplete="name"
+          value={values.full_name}
+          onChange={change}
+          error={errors.full_name}
+          maxLength={80}
+          required
+        />
+
+        <TextField
+          label="Email"
+          name="email"
+          type="email"
+          autoComplete="email"
+          value={values.email}
+          onChange={change}
+          error={errors.email}
+          maxLength={254}
+          required
+        />
+
         <TextField
           label="Password"
           name="password"
@@ -78,16 +159,25 @@ export default function RegisterPage() {
           required
           help={
             <ul className="pw-rules" aria-label="Password rules">
-              {checks.map((c) => (
-                <li key={c.id} className={c.ok ? 'ok' : ''}>
-                  <Icon name={c.ok ? 'check' : 'minus'} size={12} />
-                  {c.label}
-                  <span className="sr-only">{c.ok ? ' (met)' : ' (not met yet)'}</span>
+              {checks.map((check) => (
+                <li
+                  key={check.id}
+                  className={check.ok ? 'ok' : ''}
+                >
+                  <Icon
+                    name={check.ok ? 'check' : 'minus'}
+                    size={12}
+                  />
+                  {check.label}
+                  <span className="sr-only">
+                    {check.ok ? ' (met)' : ' (not met yet)'}
+                  </span>
                 </li>
               ))}
             </ul>
           }
         />
+
         <TextField
           label="Confirm password"
           name="confirm_password"
@@ -99,8 +189,40 @@ export default function RegisterPage() {
           maxLength={128}
           required
         />
-        <TextField label="Business name" name="retailer_name" autoComplete="organization" value={values.retailer_name} onChange={change} error={errors.retailer_name} maxLength={100} required />
-        {markets.length > 0 || !marketsError ? (
+
+        <TextField
+          label="Business name"
+          name="retailer_name"
+          autoComplete="organization"
+          value={values.retailer_name}
+          onChange={change}
+          error={errors.retailer_name}
+          maxLength={100}
+          required
+        />
+
+        {!marketsLoaded ? (
+          <SelectField
+            label="Country"
+            name="country_code"
+            value=""
+            onChange={change}
+            required
+            placeholder="Loading countries..."
+            options={[]}
+          />
+        ) : marketsError ? (
+          <TextField
+            label="Country code"
+            name="country_code"
+            value={values.country_code}
+            onChange={change}
+            error={errors.country_code}
+            help="Enter your two-letter country code, for example IN for India."
+            maxLength={2}
+            required
+          />
+        ) : (
           <SelectField
             label="Country"
             name="country_code"
@@ -108,21 +230,19 @@ export default function RegisterPage() {
             onChange={change}
             error={errors.country_code}
             required
-            placeholder={markets.length ? 'Choose a country' : 'Loading countries...'}
-            options={markets.map((m) => ({ value: m.country_code, label: m.country_name }))}
-          />
-        ) : (
-          <TextField
-            label="Country code"
-            name="country_code"
-            value={values.country_code}
-            onChange={(e) => setValues((v) => ({ ...v, country_code: e.target.value.toUpperCase().slice(0, 3) }))}
-            error={errors.country_code}
-            help="Two-letter country code, for example the one on your business registration."
-            required
+            placeholder="Choose a country"
+            options={markets.map((market) => ({
+              value: market.country_code,
+              label: market.country_name,
+            }))}
           />
         )}
-        <button type="submit" className="btn btn-primary btn-block" disabled={busy}>
+
+        <button
+          type="submit"
+          className="btn btn-primary btn-block"
+          disabled={busy || !marketsLoaded}
+        >
           {busy ? 'Creating account...' : 'Create account'}
         </button>
       </form>
