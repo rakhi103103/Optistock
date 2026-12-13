@@ -10,8 +10,15 @@ export const ALERT_TYPES = ['stockout', 'overstock', 'dead_stock', 'price', 'sup
 export const HORIZON_DAYS = [7, 14, 28];
 export const DECISIONS = ['approved', 'rejected'];
 
-export const REQUIRED_UPLOAD_FIELDS = ['date', 'store_nbr', 'family', 'sales'];
+
+export const REQUIRED_UPLOAD_FIELDS = [
+  'date',
+  'family',
+  'sales',
+];
+
 export const OPTIONAL_UPLOAD_FIELDS = [
+  'store_nbr',
   'onpromotion',
   'current_price',
   'unit_cost',
@@ -23,11 +30,11 @@ export const OPTIONAL_UPLOAD_FIELDS = [
 
 export const UPLOAD_FIELD_LABELS = {
   date: 'Date',
-  store_nbr: 'Store number',
-  family: 'Product family',
-  sales: 'Sales (units)',
+  store_nbr: 'Store / branch',
+  family: 'Product / product family',
+  sales: 'Sales (units or revenue)',
   onpromotion: 'Items on promotion',
-  current_price: 'Current price',
+  current_price: 'Selling price',
   unit_cost: 'Unit cost',
   current_stock: 'Current stock',
   lead_time_days: 'Lead time (days)',

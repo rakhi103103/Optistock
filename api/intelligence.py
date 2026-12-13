@@ -83,7 +83,10 @@ class Alert(Base):
     severity = Column(String(20))
     title = Column(String(200))
     message = Column(Text)
+    store_nbr = Column(Integer, nullable=True)
+    family = Column(String(150), nullable=True)
     is_read = Column(Integer, default=0)
+    is_active = Column(Integer, default=1)
     created_at = Column(DateTime, default=datetime.utcnow)
 
     __table_args__ = (
@@ -132,6 +135,26 @@ class UserInvitation(Base):
 
 Base.metadata.create_all(bind=engine)
 
+# Add alert metadata to existing SQLite databases without deleting records.
+with engine.begin() as connection:
+    alert_columns = {
+        row[1]
+        for row in connection.exec_driver_sql(
+            "PRAGMA table_info(business_alerts)"
+        ).fetchall()
+    }
+    if "store_nbr" not in alert_columns:
+        connection.exec_driver_sql(
+            "ALTER TABLE business_alerts ADD COLUMN store_nbr INTEGER"
+        )
+    if "family" not in alert_columns:
+        connection.exec_driver_sql(
+            "ALTER TABLE business_alerts ADD COLUMN family VARCHAR(150)"
+        )
+    if "is_active" not in alert_columns:
+        connection.exec_driver_sql(
+            "ALTER TABLE business_alerts ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1"
+        )
 
 
 # ============================================================
@@ -194,7 +217,16 @@ def build_forecast(data, horizon):
     return pd.DataFrame(result["forecast"])
 
 
+def require_unit_sales(data):
+    if data is None or "sales_measure" not in data.columns:
+        fail(422, "Inventory demand calculations require sales measured in units. Please upload and map a quantity-sold column.")
+    measures = set(data["sales_measure"].dropna().astype(str).str.strip().str.lower().unique())
+    if measures != {"units"}:
+        fail(422, "Inventory demand calculations require unit sales. Your uploaded forecast target is revenue, which cannot be treated as stock units.")
+
+
 def get_forecast_for_inventory(data, horizon):
+    require_unit_sales(data)
     forecast = build_forecast(data, horizon)
 
     if forecast.empty:
@@ -205,82 +237,137 @@ def get_forecast_for_inventory(data, horizon):
     return forecast
 
 
+def _risk_score(value):
+    return int(max(0, min(100, round(float(value)))))
+
+
+def _risk_level(stockout_score, overstock_score):
+    score = max(stockout_score, overstock_score)
+    if score >= 67:
+        return "high"
+    if score >= 34:
+        return "medium"
+    return "low"
+
+
 def inventory_risk(item, forecast, safety_days, lead_time):
     selected = forecast[
         (forecast["store_nbr"] == item.store_nbr)
-        & (forecast["family"] == item.family)
-    ].sort_values("date")
-
+        & (forecast["family"].astype(str) == str(item.family))
+    ].sort_values("date").copy()
     if selected.empty:
         return None
 
-    available_days = len(selected)
-    average_daily_demand = float(
-        selected["predicted_sales"].mean()
-    )
-
-    covered_days = min(lead_time, available_days)
-
-    expected_demand = float(
-        selected.head(covered_days)["predicted_sales"].sum()
-    )
-
+    selected["predicted_sales"] = pd.to_numeric(
+        selected["predicted_sales"], errors="coerce"
+    ).fillna(0).clip(lower=0)
+    daily = selected["predicted_sales"].tolist()
+    available_days = len(daily)
+    effective_lead = int(item.lead_time_days or lead_time or 7)
+    safety_days = max(0.0, float(safety_days or 0))
+    current_stock = max(0.0, float(item.current_stock or 0))
+    average_daily_demand = float(np.mean(daily)) if daily else 0.0
+    covered_days = min(effective_lead, available_days)
+    expected_demand = float(sum(daily[:covered_days]))
     safety_stock = average_daily_demand * safety_days
-
     days_remaining = (
-        float(item.current_stock) / average_daily_demand
-        if average_daily_demand > 0
-        else None
+        current_stock / average_daily_demand
+        if average_daily_demand > 0 else None
     )
-
-    sufficient = available_days >= lead_time
-
+    sufficient = available_days >= effective_lead
     reorder_quantity = (
-        max(0, expected_demand + safety_stock - item.current_stock)
-        if sufficient
-        else None
+        max(0.0, expected_demand + safety_stock - current_stock)
+        if sufficient else None
     )
 
-    if days_remaining is None:
-        risk = "low"
-    elif days_remaining <= lead_time:
-        risk = "high"
-    elif days_remaining <= lead_time + safety_days:
-        risk = "medium"
+    if average_daily_demand <= 0:
+        stockout_score = 0 if current_stock > 0 else 100
+        overstock_score = 100 if current_stock > 0 else 0
     else:
-        risk = "low"
+        cover = days_remaining or 0.0
+        stockout_score = _risk_score(100 / (1 + np.exp(-((effective_lead + safety_days - cover) / 2.0))))
+        overstock_score = _risk_score(100 / (1 + np.exp(-((cover - 30.0) / 5.0))))
+
+    risk = _risk_level(stockout_score, overstock_score)
+    stockout_risk_level = (
+        "high" if stockout_score >= 67
+        else "medium" if stockout_score >= 34
+        else "low"
+    )
+    stockout_date = None
+    if current_stock <= 0 and daily:
+        stockout_date = pd.to_datetime(selected.iloc[0]["date"]).date()
+    elif current_stock > 0:
+        cumulative = np.cumsum(daily)
+        hit = np.flatnonzero(cumulative >= current_stock)
+        if len(hit):
+            stockout_date = pd.to_datetime(selected.iloc[int(hit[0])]["date"]).date()
+
+    reorder_date = (
+        stockout_date - timedelta(days=effective_lead)
+        if stockout_date is not None else None
+    )
+    if reorder_date is not None and reorder_date < pd.to_datetime(selected.iloc[0]["date"]).date():
+        reorder_date = pd.to_datetime(selected.iloc[0]["date"]).date()
+
+    reason_parts = []
+    if days_remaining is None:
+        reason_parts.append("No positive forecast demand is available for this product.")
+    else:
+        reason_parts.append(f"Current stock covers approximately {days_remaining:.1f} days of forecast demand.")
+        if days_remaining <= effective_lead + safety_days:
+            reason_parts.append("Coverage is at or below lead time plus safety-stock days.")
+        elif days_remaining > 30:
+            reason_parts.append("Stock coverage exceeds the 30-day overstock review threshold.")
+    if not item.lead_time_days:
+        reason_parts.append("Lead time uses the business default and is an assumption.")
 
     return {
         "inventory_id": item.id,
-        "store_nbr": item.store_nbr,
-        "family": item.family,
-        "current_stock": round(float(item.current_stock), 2),
+        "store_nbr": int(item.store_nbr),
+        "family": str(item.family),
+        "current_stock": round(current_stock, 2),
+        "avg_daily_forecast": round(average_daily_demand, 2),
         "average_daily_demand": round(average_daily_demand, 2),
         "expected_demand": round(expected_demand, 2),
         "safety_stock": round(safety_stock, 2),
-        "days_of_stock_remaining": (
-            round(days_remaining, 2)
-            if days_remaining is not None else None
-        ),
-        "reorder_quantity": (
-            round(reorder_quantity, 2)
-            if reorder_quantity is not None else None
-        ),
-        "inventory_risk": risk,
-        "forecast_horizon_insufficient": not sufficient
+        "days_of_cover": round(days_remaining, 2) if days_remaining is not None else None,
+        "days_of_stock_remaining": round(days_remaining, 2) if days_remaining is not None else None,
+        "lead_time_days": effective_lead,
+        "stockout_risk": stockout_score,
+        "overstock_risk": overstock_score,
+        "risk_level": risk,
+        "inventory_risk": stockout_risk_level,
+        "reorder_quantity": round(reorder_quantity, 2) if reorder_quantity is not None else None,
+        "reorder_qty": round(reorder_quantity, 2) if reorder_quantity is not None else None,
+        "expected_stockout_date": stockout_date.isoformat() if stockout_date else None,
+        "reorder_date": reorder_date.isoformat() if reorder_date else None,
+        "pack_size": item.pack_size,
+        "confidence_level": "low",
+        "is_assumed": not bool(item.lead_time_days),
+        "forecast_horizon_insufficient": not sufficient,
+        "reason": " ".join(reason_parts)
     }
 
 
-def create_alert(db, business_id, key, alert_type, severity, title, message):
+def create_alert(
+    db, business_id, key, alert_type, severity, title, message,
+    store_nbr=None, family=None
+):
     existing = db.query(Alert).filter(
         Alert.business_id == business_id,
         Alert.alert_key == key
     ).first()
-
     if existing:
+        was_inactive = not bool(existing.is_active)
         existing.severity = severity
         existing.title = title
         existing.message = message
+        existing.store_nbr = store_nbr
+        existing.family = family
+        existing.is_active = 1
+        if was_inactive:
+            existing.is_read = 0
         return existing
 
     alert = Alert(
@@ -290,11 +377,44 @@ def create_alert(db, business_id, key, alert_type, severity, title, message):
         alert_type=alert_type,
         severity=severity,
         title=title,
-        message=message
+        message=message,
+        store_nbr=store_nbr,
+        family=family,
+        is_active=1
     )
-
     db.add(alert)
     return alert
+
+
+def paginate_rows(rows, query, filter_keys=()):
+    result = list(rows)
+    for key in filter_keys:
+        value = query.get(key)
+        if value is not None and value != "":
+            result = [row for row in result if str(row.get(key)) == str(value)]
+    search = str(query.get("search") or "").strip().lower()[:100]
+    if search:
+        result = [
+            row for row in result
+            if any(value is not None and not isinstance(value, (dict, list)) and search in str(value).lower()
+                   for value in row.values())
+        ]
+    sort_by = query.get("sort_by")
+    sort_dir = -1 if str(query.get("sort_dir", "desc")).lower() == "desc" else 1
+    if sort_by and result and sort_by in result[0]:
+        result.sort(
+            key=lambda row: (row.get(sort_by) is None, row.get(sort_by)),
+            reverse=(sort_dir == -1)
+        )
+    page_size = min(100, max(1, int(query.get("page_size") or 25)))
+    page = max(1, int(query.get("page") or 1))
+    start = (page - 1) * page_size
+    return {
+        "items": result[start:start + page_size],
+        "total_items": len(result),
+        "page": page,
+        "page_size": page_size
+    }
 
 
 def require_owner(user):
@@ -308,54 +428,66 @@ def require_owner(user):
 
 @router.get("/inventory/risk")
 def get_inventory_risk(
-    horizon: int = Query(16, ge=1, le=16),
+    horizon: int = Query(16, ge=1, le=28),
+    store_nbr: Optional[int] = None,
+    family: Optional[str] = None,
+    risk_level: Optional[str] = None,
+    risk_type: Optional[str] = None,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(25, ge=1, le=100),
+    sort_by: Optional[str] = None,
+    sort_dir: str = "desc",
+    search: Optional[str] = None,
     user: User = Depends(current_user),
     db: Session = Depends(get_db)
 ):
     _, data = get_ready_data(db, user)
-
     settings = get_assumptions(db, user.business_id)
     forecast = get_forecast_for_inventory(data, horizon)
-
-    items = db.query(Inventory).filter(
-        Inventory.business_id == user.business_id
-    ).all()
-
+    items = db.query(Inventory).filter(Inventory.business_id == user.business_id).all()
     results = []
+    active_alert_keys = set()
 
     for item in items:
-        result = inventory_risk(
-            item,
-            forecast,
-            settings.safety_stock_days,
-            settings.default_lead_time_days
-        )
+        result = inventory_risk(item, forecast, settings.safety_stock_days, settings.default_lead_time_days)
+        if not result:
+            continue
+        results.append(result)
+        if result["stockout_risk"] >= 34:
+            key = f"stockout:{item.id}"
+            active_alert_keys.add(key)
+            severity = "critical" if result["stockout_risk"] >= 67 else "warning"
+            create_alert(db, user.business_id, key, "stockout", severity, "Stockout risk",
+                         f"{item.family} at store {item.store_nbr} has {result['days_of_cover']} days of cover against a {result['lead_time_days']}-day lead time.", item.store_nbr, item.family)
+        if result["overstock_risk"] >= 67:
+            key = f"overstock:{item.id}"
+            active_alert_keys.add(key)
+            create_alert(db, user.business_id, key, "overstock", "warning", "Overstock risk",
+                         f"{item.family} at store {item.store_nbr} has unusually high forecast stock coverage.", item.store_nbr, item.family)
 
-        if result:
-            results.append(result)
-
-            if result["inventory_risk"] in ("high", "medium"):
-                create_alert(
-                    db,
-                    user.business_id,
-                    f"inventory:{item.id}",
-                    "inventory_risk",
-                    result["inventory_risk"],
-                    f"{result['inventory_risk'].title()} stock risk",
-                    (
-                        f"{item.family} at store {item.store_nbr} "
-                        f"has approximately "
-                        f"{result['days_of_stock_remaining']} days of stock remaining."
-                    )
-                )
+    # Deactivate inventory alerts whose triggering condition no longer exists.
+    existing_alerts = db.query(Alert).filter(
+        Alert.business_id == user.business_id,
+        Alert.alert_type.in_(["stockout", "overstock"]),
+        Alert.is_active == 1
+    ).all()
+    for alert in existing_alerts:
+        if alert.alert_key not in active_alert_keys:
+            alert.is_active = 0
 
     db.commit()
+    if store_nbr is not None:
+        results = [row for row in results if row["store_nbr"] == store_nbr]
+    if family:
+        results = [row for row in results if row["family"] == family]
+    if risk_level:
+        results = [row for row in results if row["risk_level"] == risk_level.lower()]
+    if risk_type == "stockout":
+        results = [row for row in results if row["stockout_risk"] >= 34]
+    elif risk_type == "overstock":
+        results = [row for row in results if row["overstock_risk"] >= 34]
 
-    return {
-        "business_id": user.business_id,
-        "items_analyzed": len(results),
-        "results": results
-    }
+    return {**paginate_rows(results, {"page": page, "page_size": page_size, "sort_by": sort_by or ("overstock_risk" if risk_type == "overstock" else "stockout_risk"), "sort_dir": sort_dir, "search": search}), "business_id": user.business_id, "items_analyzed": len(results)}
 
 
 # ============================================================
@@ -364,79 +496,88 @@ def get_inventory_risk(
 
 @router.get("/reorder/recommendations")
 def get_reorder_recommendations(
-    horizon: int = Query(16, ge=1, le=16),
+    horizon: int = Query(16, ge=1, le=28),
+    store_nbr: Optional[int] = None,
+    family: Optional[str] = None,
+    status: Optional[str] = None,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(25, ge=1, le=100),
+    sort_by: Optional[str] = None,
+    sort_dir: str = "asc",
+    search: Optional[str] = None,
     user: User = Depends(current_user),
     db: Session = Depends(get_db)
 ):
     _, data = get_ready_data(db, user)
-
     settings = get_assumptions(db, user.business_id)
     forecast = get_forecast_for_inventory(data, horizon)
+    inventory = db.query(Inventory).filter(Inventory.business_id == user.business_id).all()
+    rows = []
 
-    items = db.query(Inventory).filter(
-        Inventory.business_id == user.business_id
-    ).all()
-
-    results = []
-
-    for item in items:
-        result = inventory_risk(
-            item,
-            forecast,
-            settings.safety_stock_days,
-            settings.default_lead_time_days
-        )
-
-        if not result or result["reorder_quantity"] is None:
+    for item in inventory:
+        risk = inventory_risk(item, forecast, settings.safety_stock_days, settings.default_lead_time_days)
+        if not risk or risk["reorder_quantity"] is None or risk["reorder_quantity"] <= 0:
+            pending_old = db.query(ReorderRecommendation).filter(
+                ReorderRecommendation.business_id == user.business_id,
+                ReorderRecommendation.inventory_id == item.id,
+                ReorderRecommendation.status == "pending"
+            ).all()
+            for old in pending_old:
+                old.status = "superseded"
             continue
+        quantity = float(risk["reorder_quantity"])
+        pack_size = float(item.pack_size) if item.pack_size and item.pack_size > 0 else None
+        if pack_size:
+            quantity = float(np.ceil(quantity / pack_size) * pack_size)
+        else:
+            quantity = float(np.ceil(quantity))
 
-        if result["reorder_quantity"] <= 0:
-            continue
-
-        existing = db.query(ReorderRecommendation).filter(
+        latest = db.query(ReorderRecommendation).filter(
             ReorderRecommendation.business_id == user.business_id,
-            ReorderRecommendation.inventory_id == item.id,
-            ReorderRecommendation.status == "pending"
-        ).first()
-
-        if existing:
-            existing.current_stock = result["current_stock"]
-            existing.expected_demand = result["expected_demand"]
-            existing.safety_stock = result["safety_stock"]
-            existing.reorder_quantity = result["reorder_quantity"]
-            recommendation = existing
+            ReorderRecommendation.inventory_id == item.id
+        ).order_by(ReorderRecommendation.created_at.desc()).first()
+        if latest and latest.status == "pending":
+            recommendation = latest
+            recommendation.current_stock = risk["current_stock"]
+            recommendation.expected_demand = risk["expected_demand"]
+            recommendation.safety_stock = risk["safety_stock"]
+            recommendation.reorder_quantity = quantity
+        elif latest and latest.status != "pending" and abs(float(latest.current_stock or 0) - risk["current_stock"]) < 0.01 and abs(float(latest.reorder_quantity or 0) - quantity) < 0.01:
+            recommendation = latest
         else:
             recommendation = ReorderRecommendation(
-                id=str(uuid.uuid4()),
-                business_id=user.business_id,
-                inventory_id=item.id,
-                store_nbr=item.store_nbr,
-                family=item.family,
-                current_stock=result["current_stock"],
-                expected_demand=result["expected_demand"],
-                safety_stock=result["safety_stock"],
-                reorder_quantity=result["reorder_quantity"]
+                id=str(uuid.uuid4()), business_id=user.business_id, inventory_id=item.id,
+                store_nbr=item.store_nbr, family=item.family, current_stock=risk["current_stock"],
+                expected_demand=risk["expected_demand"], safety_stock=risk["safety_stock"],
+                reorder_quantity=quantity, status="pending"
             )
             db.add(recommendation)
 
-        results.append({
+        rows.append({
             "recommendation_id": recommendation.id,
             "inventory_id": item.id,
             "store_nbr": item.store_nbr,
             "family": item.family,
-            "current_stock": result["current_stock"],
-            "expected_demand": result["expected_demand"],
-            "safety_stock": result["safety_stock"],
-            "reorder_quantity": result["reorder_quantity"],
-            "status": recommendation.status
+            "reorder_qty": round(quantity, 2),
+            "reorder_date": risk["reorder_date"],
+            "expected_stockout_date": risk["expected_stockout_date"],
+            "pack_size": pack_size,
+            "confidence_level": risk["confidence_level"],
+            "reason": risk["reason"] + f" Reorder quantity includes {risk['safety_stock']:.2f} units of safety stock.",
+            "status": recommendation.status,
+            "decision": recommendation.status if recommendation.status != "pending" else None,
+            "note": recommendation.decision_note,
+            "is_assumed": risk["is_assumed"]
         })
 
     db.commit()
-
-    return {
-        "recommendations": results,
-        "count": len(results)
-    }
+    if store_nbr is not None:
+        rows = [row for row in rows if row["store_nbr"] == store_nbr]
+    if family:
+        rows = [row for row in rows if row["family"] == family]
+    if status:
+        rows = [row for row in rows if row["status"] == status]
+    return paginate_rows(rows, {"page": page, "page_size": page_size, "sort_by": sort_by or "reorder_date", "sort_dir": sort_dir, "search": search})
 
 
 class DecisionBody(BaseModel):
@@ -453,8 +594,10 @@ def decide_reorder(
 ):
     decision = body.decision.strip().lower()
 
-    if decision not in ("approved", "rejected", "ordered"):
-        fail(422, "Decision must be approved, rejected or ordered.")
+    if decision not in ("approved", "rejected"):
+        fail(422, "Decision must be approved or rejected.")
+    if user.role not in ("owner", "manager"):
+        fail(403, "Your role cannot decide reorder recommendations.")
 
     recommendation = db.query(ReorderRecommendation).filter(
         ReorderRecommendation.id == recommendation_id,
@@ -463,15 +606,18 @@ def decide_reorder(
 
     if not recommendation:
         fail(404, "Reorder recommendation not found.")
+    if recommendation.status != "pending":
+        fail(409, "This reorder recommendation has already been decided.")
 
     recommendation.status = decision
     recommendation.decision_note = body.note
     db.commit()
 
     return {
-        "status": "updated",
+        "status": decision,
         "recommendation_id": recommendation.id,
-        "decision": decision
+        "decision": decision,
+        "note": recommendation.decision_note
     }
 
 
@@ -481,57 +627,39 @@ def decide_reorder(
 
 @router.get("/dead-stock")
 def get_dead_stock(
-    zero_sales_days: int = Query(10, ge=1, le=365),
-    lookback_days: int = Query(30, ge=1, le=365),
+    store_nbr: Optional[int] = None,
+    family: Optional[str] = None,
+    suggested_action: Optional[str] = None,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(25, ge=1, le=100),
+    sort_by: Optional[str] = None,
+    sort_dir: str = "desc",
+    search: Optional[str] = None,
     user: User = Depends(current_user),
     db: Session = Depends(get_db)
 ):
     _, data = get_ready_data(db, user)
+    inventory = db.query(Inventory).filter(Inventory.business_id == user.business_id).all()
+    from api.business_metrics import calculate_dead_stock
+    results = calculate_dead_stock(data, inventory)
+    active_keys = set()
+    for row in results:
+        key = f"dead_stock:{row['inventory_id']}"
+        active_keys.add(key)
+        create_alert(db, user.business_id, key, "dead_stock", "warning", "Possible dead stock", row["reason"], row["store_nbr"], row["family"])
+    old = db.query(Alert).filter(Alert.business_id == user.business_id, Alert.alert_type == "dead_stock", Alert.is_active == 1).all()
+    for alert in old:
+        if alert.alert_key not in active_keys:
+            alert.is_active = 0
+    db.commit()
 
-    data["date"] = pd.to_datetime(data["date"])
-    cutoff = data["date"].max() - pd.Timedelta(days=lookback_days - 1)
-
-    recent = data[data["date"] >= cutoff]
-
-    results = []
-
-    inventory = db.query(Inventory).filter(
-        Inventory.business_id == user.business_id
-    ).all()
-
-    for item in inventory:
-        group = recent[
-            (recent["store_nbr"] == item.store_nbr)
-            & (recent["family"] == item.family)
-        ]
-
-        if group.empty:
-            continue
-
-        daily = group.groupby("date")["sales"].sum()
-        zero_days = int((daily == 0).sum())
-
-        if zero_days >= zero_sales_days and item.current_stock > 0:
-            results.append({
-                "inventory_id": item.id,
-                "store_nbr": item.store_nbr,
-                "family": item.family,
-                "current_stock": item.current_stock,
-                "zero_sales_days": zero_days,
-                "average_daily_sales": round(float(daily.mean()), 2),
-                "status": "possible_dead_stock"
-            })
-
-    return {
-        "lookback_period_days": lookback_days,
-        "zero_sales_threshold": zero_sales_days,
-        "possible_dead_stock_items": len(results),
-        "results": results,
-        "warning": (
-            "This is a sales-based indicator. It does not prove that "
-            "the product is unsellable or obsolete."
-        )
-    }
+    if store_nbr is not None:
+        results = [row for row in results if row["store_nbr"] == store_nbr]
+    if family:
+        results = [row for row in results if row["family"] == family]
+    if suggested_action:
+        results = [row for row in results if row["suggested_action"] == suggested_action]
+    return {**paginate_rows(results, {"page": page, "page_size": page_size, "sort_by": sort_by or "days_since_last_sale", "sort_dir": sort_dir, "search": search}), "warning": "Dead-stock status is a sales-history indicator, not proof that a product is obsolete."}
 
 
 # ============================================================
@@ -540,113 +668,112 @@ def get_dead_stock(
 
 @router.get("/pricing/recommendations")
 def get_pricing_recommendations(
+    store_nbr: Optional[int] = None,
+    family: Optional[str] = None,
+    status: Optional[str] = None,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(25, ge=1, le=100),
+    sort_by: Optional[str] = None,
+    sort_dir: str = "desc",
+    search: Optional[str] = None,
     user: User = Depends(current_user),
     db: Session = Depends(get_db)
 ):
     settings = get_assumptions(db, user.business_id)
-
-    items = db.query(Inventory).filter(
-        Inventory.business_id == user.business_id
-    ).all()
-
-    results = []
+    items = db.query(Inventory).filter(Inventory.business_id == user.business_id).all()
+    target_margin = float(settings.target_margin_pct or 25)
+    max_change = float(settings.maximum_price_change_pct or 10) / 100
+    rows = []
 
     for item in items:
         cost = float(item.unit_cost or 0)
         current_price = float(item.selling_price or 0)
-
-        # A recommendation cannot be calculated without both values.
-        if cost <= 0 or current_price <= 0:
+        if cost <= 0 or current_price <= 0 or target_margin <= 0 or target_margin >= 100:
+            pending_old = db.query(PricingRecommendation).filter(
+                PricingRecommendation.business_id == user.business_id,
+                PricingRecommendation.inventory_id == item.id,
+                PricingRecommendation.status == "pending"
+            ).all()
+            for old in pending_old:
+                old.status = "superseded"
+            continue
+        current_margin = ((current_price - cost) / current_price) * 100
+        if current_margin >= target_margin:
+            pending_old = db.query(PricingRecommendation).filter(
+                PricingRecommendation.business_id == user.business_id,
+                PricingRecommendation.inventory_id == item.id,
+                PricingRecommendation.status == "pending"
+            ).all()
+            for old in pending_old:
+                old.status = "superseded"
             continue
 
-        if cost >= current_price:
+        margin_floor = cost / (1 - target_margin / 100)
+        min_allowed = max(margin_floor, current_price * (1 - max_change))
+        max_allowed = current_price * (1 + max_change)
+        if min_allowed > max_allowed:
             continue
-
-        current_margin = (
-            (current_price - cost) / current_price
-        ) * 100
-
-        target_margin = settings.target_margin_pct
-
-        if target_margin >= 100:
-            continue
-
-        target_price = cost / (1 - target_margin / 100)
-
-        maximum_change = settings.maximum_price_change_pct / 100
-
-        minimum_price = current_price * (1 - maximum_change)
-        maximum_price = current_price * (1 + maximum_change)
-
-        recommended_price = min(
-            max(target_price, minimum_price),
-            maximum_price
-        )
-
-        recommended_margin = (
-            (recommended_price - cost) / recommended_price
-        ) * 100
-
+        recommended = min(max(margin_floor, min_allowed), max_allowed)
+        current_margin = ((current_price - cost) / current_price) * 100
+        new_margin = ((recommended - cost) / recommended) * 100
         reason = (
-            "Price calculated from unit cost and target margin. "
-            "Demand elasticity has not been estimated."
+            "Recommended price is calculated from actual unit cost, the configured target margin "
+            "and the maximum allowed price movement. Demand elasticity has not been estimated, "
+            "so expected demand change is not claimed."
         )
 
-        existing = db.query(PricingRecommendation).filter(
+        latest = db.query(PricingRecommendation).filter(
             PricingRecommendation.business_id == user.business_id,
-            PricingRecommendation.inventory_id == item.id,
-            PricingRecommendation.status == "pending"
-        ).first()
-
-        if existing:
-            existing.current_price = current_price
-            existing.unit_cost = cost
-            existing.recommended_price = round(recommended_price, 2)
-            existing.current_margin_pct = round(current_margin, 2)
-            existing.recommended_margin_pct = round(recommended_margin, 2)
-            existing.reason = reason
-            recommendation = existing
+            PricingRecommendation.inventory_id == item.id
+        ).order_by(PricingRecommendation.created_at.desc()).first()
+        if latest and latest.status == "pending":
+            recommendation = latest
+            recommendation.current_price = current_price
+            recommendation.unit_cost = cost
+            recommendation.recommended_price = round(recommended, 2)
+            recommendation.current_margin_pct = round(current_margin, 2)
+            recommendation.recommended_margin_pct = round(new_margin, 2)
+            recommendation.reason = reason
+        elif latest and latest.status != "pending" and abs(float(latest.current_price or 0) - current_price) < 0.01 and abs(float(latest.unit_cost or 0) - cost) < 0.01 and abs(float(latest.recommended_price or 0) - recommended) < 0.01:
+            recommendation = latest
         else:
             recommendation = PricingRecommendation(
-                id=str(uuid.uuid4()),
-                business_id=user.business_id,
-                inventory_id=item.id,
-                store_nbr=item.store_nbr,
-                family=item.family,
-                current_price=current_price,
-                unit_cost=cost,
-                recommended_price=round(recommended_price, 2),
+                id=str(uuid.uuid4()), business_id=user.business_id, inventory_id=item.id,
+                store_nbr=item.store_nbr, family=item.family, current_price=current_price,
+                unit_cost=cost, recommended_price=round(recommended, 2),
                 current_margin_pct=round(current_margin, 2),
-                recommended_margin_pct=round(recommended_margin, 2),
-                reason=reason
+                recommended_margin_pct=round(new_margin, 2), reason=reason, status="pending"
             )
             db.add(recommendation)
 
-        results.append({
+        rows.append({
             "recommendation_id": recommendation.id,
-            "inventory_id": item.id,
             "store_nbr": item.store_nbr,
             "family": item.family,
-            "current_price": current_price,
-            "unit_cost": cost,
-            "recommended_price": round(recommended_price, 2),
+            "current_price": round(current_price, 2),
+            "recommended_price": round(recommended, 2),
+            "unit_cost": round(cost, 2),
+            "min_allowed_price": round(min_allowed, 2),
+            "max_allowed_price": round(max_allowed, 2),
             "current_margin_pct": round(current_margin, 2),
-            "recommended_margin_pct": round(recommended_margin, 2),
+            "new_margin_pct": round(new_margin, 2),
+            "expected_demand_change_pct": None,
+            "confidence_level": "low",
             "reason": reason,
-            "status": recommendation.status
+            "status": recommendation.status,
+            "decision": recommendation.status if recommendation.status != "pending" else None,
+            "note": recommendation.decision_note,
+            "is_assumed": True
         })
 
     db.commit()
-
-    return {
-        "recommendations": results,
-        "count": len(results),
-        "method": "cost_and_target_margin",
-        "limitation": (
-            "These are margin-based recommendations, not "
-            "elasticity-trained demand-optimised prices."
-        )
-    }
+    if store_nbr is not None:
+        rows = [row for row in rows if row["store_nbr"] == store_nbr]
+    if family:
+        rows = [row for row in rows if row["family"] == family]
+    if status:
+        rows = [row for row in rows if row["status"] == status]
+    return {**paginate_rows(rows, {"page": page, "page_size": page_size, "sort_by": sort_by or "recommended_price", "sort_dir": sort_dir, "search": search}), "method": "cost_and_target_margin", "limitation": "Demand elasticity is not estimated; expected demand change is therefore unavailable."}
 
 
 @router.post("/pricing/{recommendation_id}/decision")
@@ -660,6 +787,7 @@ def decide_pricing(
 
     if decision not in ("approved", "rejected", "applied"):
         fail(422, "Decision must be approved, rejected or applied.")
+    require_owner(user)
 
     recommendation = db.query(PricingRecommendation).filter(
         PricingRecommendation.id == recommendation_id,
@@ -668,6 +796,8 @@ def decide_pricing(
 
     if not recommendation:
         fail(404, "Pricing recommendation not found.")
+    if recommendation.status != "pending":
+        fail(409, "This pricing recommendation has already been decided.")
 
     recommendation.status = decision
     recommendation.decision_note = body.note
@@ -685,9 +815,10 @@ def decide_pricing(
     db.commit()
 
     return {
-        "status": "updated",
+        "status": decision,
         "recommendation_id": recommendation.id,
-        "decision": decision
+        "decision": decision,
+        "note": recommendation.decision_note
     }
 
 
@@ -697,31 +828,43 @@ def decide_pricing(
 
 @router.get("/alerts")
 def get_alerts(
-    unread_only: bool = False,
+    severity: Optional[str] = None,
+    is_read: Optional[bool] = None,
+    type: Optional[str] = None,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(25, ge=1, le=100),
+    sort_by: Optional[str] = None,
+    sort_dir: str = "desc",
+    search: Optional[str] = None,
     user: User = Depends(current_user),
     db: Session = Depends(get_db)
 ):
     query = db.query(Alert).filter(
-        Alert.business_id == user.business_id
+        Alert.business_id == user.business_id,
+        Alert.is_active == 1
     )
-
-    if unread_only:
-        query = query.filter(Alert.is_read == 0)
-
+    if severity:
+        query = query.filter(Alert.severity == severity)
+    if is_read is not None:
+        query = query.filter(Alert.is_read == (1 if is_read else 0))
+    if type:
+        query = query.filter(Alert.alert_type == type)
     alerts = query.order_by(Alert.created_at.desc()).all()
-
-    return [
+    rows = [
         {
-            "id": item.id,
+            "alert_id": item.id,
             "type": item.alert_type,
             "severity": item.severity,
             "title": item.title,
             "message": item.message,
+            "store_nbr": item.store_nbr,
+            "family": item.family,
             "is_read": bool(item.is_read),
             "created_at": item.created_at.isoformat()
         }
         for item in alerts
     ]
+    return paginate_rows(rows, {"page": page, "page_size": page_size, "sort_by": sort_by or "created_at", "sort_dir": sort_dir, "search": search})
 
 
 @router.post("/alerts/{alert_id}/read")
@@ -807,10 +950,12 @@ def get_suppliers(
 # ============================================================
 
 class WhatIfBody(BaseModel):
-    store_nbr: int
-    family: str
-    stock_change_pct: float = Field(default=0, ge=-100, le=500)
-    price_change_pct: float = Field(default=0, ge=-90, le=500)
+    store_nbr: int = Field(ge=1)
+    family: str = Field(min_length=1, max_length=150)
+    horizon_days: int = Field(default=7, ge=1, le=28)
+    price_change_pct: float = Field(default=0, ge=-30, le=30)
+    demand_change_pct: float = Field(default=0, ge=-50, le=50)
+    supplier_delay_days: int = Field(default=0, ge=0, le=14)
 
 
 @router.post("/what-if")
@@ -819,56 +964,87 @@ def run_what_if(
     user: User = Depends(current_user),
     db: Session = Depends(get_db)
 ):
+    if user.role not in ("owner", "manager"):
+        fail(403, "Your role cannot run What-If simulations.")
     _, data = get_ready_data(db, user)
-
     item = db.query(Inventory).filter(
         Inventory.business_id == user.business_id,
         Inventory.store_nbr == body.store_nbr,
         Inventory.family == body.family
     ).first()
-
     if not item:
-        fail(404, "Inventory item not found.")
+        fail(404, "Inventory item not found. Upload current stock or add it in Inventory first.")
 
-    forecast = get_forecast_for_inventory(data, 7)
-
+    settings = get_assumptions(db, user.business_id)
+    forecast = get_forecast_for_inventory(data, body.horizon_days)
     selected = forecast[
         (forecast["store_nbr"] == body.store_nbr)
-        & (forecast["family"] == body.family)
-    ]
-
+        & (forecast["family"].astype(str) == body.family)
+    ].sort_values("date")
     if selected.empty:
-        fail(404, "No forecast exists for this product.")
+        fail(404, "No forecast exists for this product in the selected horizon.")
 
-    demand = float(selected["predicted_sales"].sum())
+    predicted = pd.to_numeric(selected["predicted_sales"], errors="coerce").fillna(0).clip(lower=0)
+    baseline_units = float(predicted.sum())
+    current_stock = max(0.0, float(item.current_stock or 0))
+    current_price = float(item.selling_price or 0)
+    unit_cost = float(item.unit_cost or 0)
+    base_lead = int(item.lead_time_days or settings.default_lead_time_days or 7)
+    scenario_lead = base_lead + body.supplier_delay_days
+    safety_days = float(settings.safety_stock_days or 0)
 
-    simulated_stock = item.current_stock * (
-        1 + body.stock_change_pct / 100
-    )
+    def metrics(units, price, lead):
+        average_daily = units / max(1, body.horizon_days)
+        cover = current_stock / average_daily if average_daily > 0 else None
+        lead_demand = average_daily * lead
+        safety_stock = average_daily * safety_days
+        reorder_qty = max(0.0, lead_demand + safety_stock - current_stock)
+        if item.pack_size and item.pack_size > 0:
+            reorder_qty = float(np.ceil(reorder_qty / item.pack_size) * item.pack_size)
+        else:
+            reorder_qty = float(np.ceil(reorder_qty))
+        if average_daily <= 0:
+            stockout_score = 0 if current_stock > 0 else 100
+            overstock_score = 100 if current_stock > 0 else 0
+        else:
+            stockout_score = _risk_score(100 / (1 + np.exp(-((lead + safety_days - cover) / 2.0))))
+            overstock_score = _risk_score(100 / (1 + np.exp(-((cover - 30.0) / 5.0))))
+        revenue = units * price if price > 0 else None
+        profit = units * (price - unit_cost) if price > 0 and unit_cost > 0 else None
+        return {
+            "total_forecast_units": round(units, 2),
+            "expected_revenue": round(revenue, 2) if revenue is not None else None,
+            "expected_profit": round(profit, 2) if profit is not None else None,
+            "stockout_risk": stockout_score,
+            "overstock_risk": overstock_score,
+            "days_of_cover": round(cover, 2) if cover is not None else None,
+            "reorder_qty": round(reorder_qty, 2),
+        }
 
-    simulated_price = item.selling_price * (
-        1 + body.price_change_pct / 100
-    )
-
-    # Do not invent a demand elasticity model.
-    # Price changes are displayed as scenarios only.
-    estimated_remaining_stock = simulated_stock - demand
+    baseline_price = current_price
+    scenario_price = current_price * (1 + body.price_change_pct / 100) if current_price > 0 else 0
+    # Demand change is an explicit user-entered scenario assumption. Price changes
+    # do not alter demand because a validated elasticity model is not available.
+    scenario_units = baseline_units * (1 + body.demand_change_pct / 100)
+    baseline = metrics(baseline_units, baseline_price, base_lead)
+    scenario = metrics(scenario_units, scenario_price, scenario_lead)
 
     return {
         "store_nbr": body.store_nbr,
         "family": body.family,
-        "forecast_demand": round(demand, 2),
-        "original_stock": item.current_stock,
-        "simulated_stock": round(simulated_stock, 2),
-        "original_price": item.selling_price,
-        "simulated_price": round(simulated_price, 2),
-        "estimated_remaining_stock": round(
-            estimated_remaining_stock, 2
-        ),
-        "price_demand_effect": None,
+        "horizon_days": body.horizon_days,
+        "baseline": baseline,
+        "scenario": scenario,
+        "is_assumed": bool(body.demand_change_pct or body.supplier_delay_days or not item.lead_time_days),
+        "assumptions": {
+            "demand_change_pct": body.demand_change_pct,
+            "supplier_delay_days": body.supplier_delay_days,
+            "lead_time_days": base_lead,
+            "lead_time_is_default": not bool(item.lead_time_days),
+            "price_elasticity_applied": False
+        },
         "warning": (
-            "The price scenario does not predict a demand change. "
-            "A validated price-elasticity model is not yet available."
+            "Demand change is the scenario percentage you entered. Price changes do not automatically change forecast demand because OptiStock does not yet have a validated price-elasticity model. Revenue and profit are unavailable when selling price or unit cost is missing."
         )
     }
 
@@ -920,63 +1096,58 @@ def update_assumptions(
 
 @router.get("/explain")
 def explain_recommendation(
-    recommendation_id: str,
-    recommendation_type: str = Query(...),
+    store_nbr: int,
+    family: str,
+    date: str,
     user: User = Depends(current_user),
     db: Session = Depends(get_db)
 ):
-    kind = recommendation_type.strip().lower()
+    """Explain the requested business forecast point without inventing feature attribution."""
+    try:
+        target_date = pd.to_datetime(date, errors="raise").normalize()
+    except Exception:
+        fail(422, "A valid date in YYYY-MM-DD format is required.")
 
-    if kind == "reorder":
-        item = db.query(ReorderRecommendation).filter(
-            ReorderRecommendation.id == recommendation_id,
-            ReorderRecommendation.business_id == user.business_id
-        ).first()
+    _, data = get_ready_data(db, user)
+    result = build_forecast(data, 28)
+    selected = result[
+        (result["store_nbr"] == store_nbr)
+        & (result["family"].astype(str) == family)
+        & (pd.to_datetime(result["date"]).dt.normalize() == target_date)
+    ]
+    if selected.empty:
+        fail(404, "No forecast point exists for this store, product and date.")
 
-        if not item:
-            fail(404, "Reorder recommendation not found.")
+    predicted = float(selected.iloc[0]["predicted_sales"])
+    history = data[
+        (pd.to_numeric(data["store_nbr"], errors="coerce") == store_nbr)
+        & (data["family"].astype(str) == family)
+    ].copy()
+    history["sales"] = pd.to_numeric(history["sales"], errors="coerce")
+    recent_start = pd.to_datetime(history["date"], errors="coerce").max() - pd.Timedelta(days=27)
+    recent = history[pd.to_datetime(history["date"], errors="coerce") >= recent_start]
+    recent_average = float(recent["sales"].mean()) if not recent.empty else None
 
-        return {
-            "type": "reorder",
-            "family": item.family,
-            "explanation": (
-                f"The system calculated expected demand of "
-                f"{item.expected_demand} units during the lead-time "
-                f"period and added {item.safety_stock} units of safety "
-                f"stock. Current stock is {item.current_stock}. "
-                f"The resulting reorder quantity is "
-                f"{item.reorder_quantity}."
-            ),
-            "inputs": {
-                "current_stock": item.current_stock,
-                "expected_demand": item.expected_demand,
-                "safety_stock": item.safety_stock
-            }
-        }
+    explanation = (
+        f"The HistGradientBoostingRegressor forecast for {family} at store {store_nbr} "
+        f"on {target_date.date()} is {predicted:.2f} in the uploaded sales measurement. "
+        "The model uses calendar features (weekday, month and day of month), historical "
+        "sales lags and a rolling historical average. The uploaded business model does not "
+        "currently calculate per-prediction feature attribution, so no individual factor "
+        "is presented as the cause of this forecast."
+    )
+    if recent_average is not None:
+        explanation += f" The recent observed average over the available 28-day window is {recent_average:.2f}."
 
-    if kind == "pricing":
-        item = db.query(PricingRecommendation).filter(
-            PricingRecommendation.id == recommendation_id,
-            PricingRecommendation.business_id == user.business_id
-        ).first()
-
-        if not item:
-            fail(404, "Pricing recommendation not found.")
-
-        return {
-            "type": "pricing",
-            "family": item.family,
-            "explanation": item.reason,
-            "inputs": {
-                "unit_cost": item.unit_cost,
-                "current_price": item.current_price,
-                "recommended_price": item.recommended_price,
-                "current_margin_pct": item.current_margin_pct,
-                "recommended_margin_pct": item.recommended_margin_pct
-            }
-        }
-
-    fail(422, "Recommendation type must be reorder or pricing.")
+    return {
+        "store_nbr": store_nbr,
+        "family": family,
+        "date": target_date.strftime("%Y-%m-%d"),
+        "predicted_sales": round(predicted, 2),
+        "explanation_text": explanation,
+        "top_factors": [],
+        "feature_attribution_available": False
+    }
 
 
 # ============================================================

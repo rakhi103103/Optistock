@@ -1,4 +1,3 @@
-
 import json
 import io
 import os
@@ -136,6 +135,9 @@ class Inventory(Base):
     current_stock = Column(Float, default=0)
     unit_cost = Column(Float, default=0)
     selling_price = Column(Float, default=0)
+    lead_time_days = Column(Integer, nullable=True)
+    pack_size = Column(Float, nullable=True)
+    supplier_name = Column(String(150), nullable=True)
     updated_at = Column(DateTime, default=datetime.utcnow)
 
 
@@ -185,6 +187,25 @@ with engine.begin() as connection:
     if "detected_columns" not in upload_columns:
         connection.exec_driver_sql(
             "ALTER TABLE uploads ADD COLUMN detected_columns TEXT"
+        )
+
+    inventory_columns = {
+        row[1]
+        for row in connection.exec_driver_sql(
+            "PRAGMA table_info(inventory)"
+        ).fetchall()
+    }
+    if "lead_time_days" not in inventory_columns:
+        connection.exec_driver_sql(
+            "ALTER TABLE inventory ADD COLUMN lead_time_days INTEGER"
+        )
+    if "pack_size" not in inventory_columns:
+        connection.exec_driver_sql(
+            "ALTER TABLE inventory ADD COLUMN pack_size FLOAT"
+        )
+    if "supplier_name" not in inventory_columns:
+        connection.exec_driver_sql(
+            "ALTER TABLE inventory ADD COLUMN supplier_name VARCHAR(150)"
         )
 
 # --------------------------------------------------
@@ -267,17 +288,38 @@ def current_user(
 
 
 
+
+
 def ready_upload(db, user):
+    """
+    Return the latest successfully processed sales dataset
+    belonging to the authenticated business.
+
+    Never fall back to an unprocessed source CSV.
+    """
+
     return (
         db.query(Upload)
+        .join(
+            DatasetBatch,
+            Upload.dataset_id == DatasetBatch.id
+        )
         .filter(
             Upload.business_id == user.business_id,
+            DatasetBatch.business_id == user.business_id,
+            DatasetBatch.status == "processed",
             Upload.status == "ready",
-            Upload.file_role.in_(["sales_history", "unknown"])
+            Upload.file_role == "sales_history",
+            Upload.file_name == "Processed sales dataset"
         )
-        .order_by(Upload.created_at.desc())
+        .order_by(
+            DatasetBatch.created_at.desc(),
+            Upload.created_at.desc()
+        )
         .first()
     )
+
+
 
 
 
@@ -289,6 +331,68 @@ def read_business_data(upload):
         return pd.read_csv(upload.mapped_path)
     except Exception:
         fail(500, "Could not read business data.")
+
+
+def read_supporting_files(db, sales_upload, user):
+    """
+    Load supporting files from the same folder upload
+    as the selected sales-history dataset.
+    """
+
+    support_data = {
+        "transactions": None,
+        "holiday_calendar": None,
+        "oil_prices": None,
+        "store_info": None,
+        "inventory": None,
+        "pricing": None,
+    }
+
+    # A single-file upload has no dataset batch.
+    if not sales_upload.dataset_id:
+        return support_data
+
+    supporting_uploads = (
+        db.query(Upload)
+        .filter(
+            Upload.business_id == user.business_id,
+            Upload.dataset_id == sales_upload.dataset_id,
+            Upload.status == "ready",
+            Upload.file_role.in_([
+                "transactions",
+                "holiday_calendar",
+                "oil_prices",
+                "store_info",
+                "inventory",
+                "pricing",
+            ]),
+        )
+        .all()
+    )
+
+    for upload in supporting_uploads:
+        try:
+            path = upload.mapped_path or upload.original_path
+
+            if not path or not os.path.exists(path):
+                print(
+                    f"Supporting file missing: "
+                    f"{upload.file_name}"
+                )
+                continue
+
+            df = read_tabular_file(path)
+
+            support_data[upload.file_role] = df
+
+        except Exception as error:
+            print(
+                f"Could not read supporting file "
+                f"{upload.file_name}: {error}"
+            )
+
+    return support_data
+
 
 
 # --------------------------------------------------
@@ -332,135 +436,379 @@ def read_tabular_file(path):
     return df
 
 
+
+# --------------------------------------------------
+# FLEXIBLE COLUMN RECOGNITION
+# --------------------------------------------------
+
+import re
+
+
+def normalize_column_name(column):
+    """
+    Convert different column naming styles into
+    a consistent format for matching.
+
+    Examples:
+        Product Name  -> productname
+        product_name  -> productname
+        PRODUCT-NAME  -> productname
+    """
+    value = str(column).strip().lower()
+    return re.sub(r"[^a-z0-9]", "", value)
+
+
+COLUMN_ALIASES = {
+    "date": [
+        "date",
+        "sale_date",
+        "sales_date",
+        "transaction_date",
+        "order_date",
+        "invoice_date",
+        "timestamp",
+    ],
+
+    "family": [
+        "family",
+        "product",
+        "product_name",
+        "product_id",
+        "product_description",
+        "item",
+        "item_name",
+        "item_id",
+        "category",
+        "sku",
+        "stock_code",
+        "description",
+    ],
+
+    # Actual quantity sold, not money.
+    "quantity_sold": [
+        "quantity",
+        "qty",
+        "units",
+        "units_sold",
+        "quantity_sold",
+        "sales_quantity",
+        "sold_quantity",
+        "number_of_units",
+    ],
+
+    # Actual monetary sales value.
+    "revenue": [
+        "revenue",
+        "sales_amount",
+        "total_sales_amount",
+        "total_revenue",
+        "gross_sales",
+        "net_sales",
+        "sales_value",
+    ],
+
+    # Generic sales: its meaning must be confirmed.
+    "sales_value": [
+        "sales",
+        "sales_value",
+        "total_sales",
+    ],
+
+    # Backwards-compatible canonical target used by the mapping workflow.
+    "sales": [
+        "sales",
+        "sales_value",
+        "total_sales",
+    ],
+
+    "store_nbr": [
+        "store_nbr",
+        "store",
+        "store_id",
+        "shop_id",
+        "branch_id",
+        "branch",
+        "location_id",
+        "outlet_id",
+    ],
+
+    "current_stock": [
+        "current_stock",
+        "stock",
+        "stock_quantity",
+        "inventory",
+        "available_stock",
+        "closing_stock",
+        "on_hand",
+        "quantity_on_hand",
+    ],
+
+    "current_price": [
+        "current_price",
+        "selling_price",
+        "unit_price",
+        "retail_price",
+        "sale_price",
+        "price",
+    ],
+
+    "unit_cost": [
+        "unit_cost",
+        "purchase_price",
+        "cost",
+        "cost_price",
+        "buying_price",
+        "unit_purchase_cost",
+    ],
+
+    "onpromotion": [
+        "onpromotion",
+        "on_promotion",
+        "promotion",
+        "promotional_units",
+        "promotion_flag",
+        "is_promoted",
+        "discount",
+        "discount_percentage",
+    ],
+
+    "pack_size": [
+        "pack_size",
+        "package_size",
+        "units_per_pack",
+        "items_per_pack",
+    ],
+
+    "lead_time_days": [
+        "lead_time_days",
+        "lead_time",
+        "delivery_days",
+        "supplier_lead_time",
+    ],
+
+    "supplier_name": [
+        "supplier_name",
+        "supplier",
+        "vendor",
+        "vendor_name",
+    ],
+
+    "transactions": [
+        "transactions",
+        "transaction_count",
+        "total_transactions",
+        "number_of_transactions",
+    ],
+
+    "city": [
+        "city",
+        "town",
+        "location",
+        "store_city",
+        "branch_city",
+    ],
+
+    "state": [
+        "state",
+        "province",
+        "region",
+    ],
+
+    "type": [
+        "type",
+        "store_type",
+        "holiday_type",
+    ],
+
+    "cluster": [
+        "cluster",
+    ],
+
+    "locale": [
+        "locale",
+        "holiday_locale",
+    ],
+
+    "description": [
+        "description",
+        "holiday_name",
+        "event_name",
+    ],
+
+    "transferred": [
+        "transferred",
+        "is_transferred",
+    ],
+
+    "dcoilwtico": [
+        "dcoilwtico",
+        "oil_price",
+        "oil",
+    ],
+}
+
+
+def recognize_columns(columns):
+    """
+    Match uploaded column names to OptiStock's
+    internal field names.
+
+    Returns:
+        {
+            "date": "Transaction Date",
+            "family": "Item Name",
+            ...
+        }
+
+    Original column names are preserved as values.
+    """
+    lookup = {}
+
+    for original_column in columns:
+        normalized = normalize_column_name(original_column)
+
+        # Preserve all matching source columns so that
+        # ambiguous mappings can be handled later.
+        lookup.setdefault(normalized, []).append(original_column)
+
+    recognized = {}
+
+    for target, aliases in COLUMN_ALIASES.items():
+        matches = []
+
+        for alias in aliases:
+            normalized_alias = normalize_column_name(alias)
+
+            for original_column in lookup.get(normalized_alias, []):
+                if original_column not in matches:
+                    matches.append(original_column)
+
+        if matches:
+            recognized[target] = matches
+
+    return recognized
+
+
 def detect_file_role(df):
-    """Identify the purpose of an uploaded dataset from its columns."""
+    """
+    Detect the purpose of a file using flexible column
+    recognition.
 
-    columns = {
-        str(column).strip().lower()
-        for column in df.columns
-    }
+    Store, promotion, stock, price and cost columns
+    are not mandatory for sales-history detection.
+    """
 
-    if (
-        "date" in columns
-        and "store_nbr" in columns
-        and "family" in columns
-        and ("sales" in columns or "quantity" in columns)
-    ):
+    recognized = recognize_columns(df.columns)
+
+    has_date = "date" in recognized
+    has_product = "family" in recognized
+
+    has_sales_measure = any(
+        field in recognized
+        for field in [
+            "quantity_sold",
+            "revenue",
+            "sales_value",
+            "sales",
+        ]
+    )
+
+    if has_date and has_product and has_sales_measure:
         return "sales_history"
 
-    if (
-        "date" in columns
-        and "store_nbr" in columns
-        and "transactions" in columns
-    ):
+    if has_date and "transactions" in recognized:
         return "transactions"
 
     if (
-        "date" in columns
-        and "type" in columns
-        and ("locale" in columns or "description" in columns)
+        has_date
+        and "type" in recognized
+        and (
+            "locale" in recognized
+            or "description" in recognized
+        )
     ):
         return "holiday_calendar"
 
-    if (
-        "date" in columns
-        and ("dcoilwtico" in columns or "oil_price" in columns)
-    ):
+    if has_date and "dcoilwtico" in recognized:
         return "oil_prices"
 
     if (
-        "store_nbr" in columns
-        and ("city" in columns or "state" in columns or "cluster" in columns)
+        "store_nbr" in recognized
+        and any(
+            field in recognized
+            for field in ["city", "state", "cluster"]
+        )
     ):
         return "store_info"
 
-    if (
-        "current_stock" in columns
-        or "stock_quantity" in columns
-        or "available_stock" in columns
-    ):
+    if has_product and "current_stock" in recognized:
         return "inventory"
 
-    if (
-        "current_price" in columns
-        or "selling_price" in columns
-        or "unit_price" in columns
-    ):
+    if has_product and "current_price" in recognized:
         return "pricing"
 
     return "unknown"
 
-def sync_inventory_snapshot(db, user, mapped):
-    """
-    Save a validated inventory snapshot to this business's inventory.
-    Files without a store ID are treated as store 1.
-    """
 
-    required = {"family", "current_stock"}
+def sync_inventory_snapshot(db, user, mapped, source_name="uploaded inventory snapshot"):
+    """
+    Synchronize a validated stock snapshot into this business's inventory.
 
-    if not required.issubset(mapped.columns):
-        fail(
-            422,
-            "Inventory files must contain product and current stock columns."
-        )
+    A store identifier is required. The function never invents a store number.
+    If a dated sales-history file contains repeated snapshots, only the latest
+    non-null stock value for each store/product pair is applied. Changes are
+    recorded as stock movements so imported snapshots remain auditable.
+    """
+    if mapped is None or mapped.empty:
+        return {"synced": 0, "skipped": 0, "message": "No inventory rows were supplied."}
+
+    required = {"family", "current_stock", "store_nbr"}
+    missing = required - set(mapped.columns)
+    if missing:
+        return {
+            "synced": 0,
+            "skipped": len(mapped),
+            "message": "Inventory was not synchronized because these fields are missing: " + ", ".join(sorted(missing)) + ".",
+        }
 
     stock_data = mapped.copy()
+    stock_data["family"] = stock_data["family"].astype("string").str.strip()
+    stock_data["store_nbr"] = pd.to_numeric(stock_data["store_nbr"], errors="coerce")
+    stock_data["current_stock"] = pd.to_numeric(stock_data["current_stock"], errors="coerce")
 
-    stock_data["family"] = (
-        stock_data["family"].astype("string").str.strip()
+    invalid = (
+        stock_data["family"].isna()
+        | stock_data["family"].eq("")
+        | stock_data["store_nbr"].isna()
+        | stock_data["current_stock"].isna()
+        | ~np.isfinite(stock_data["store_nbr"].fillna(0))
+        | ~np.isfinite(stock_data["current_stock"].fillna(0))
+        | (stock_data["store_nbr"] <= 0)
+        | (stock_data["store_nbr"] % 1 != 0)
+        | (stock_data["current_stock"] < 0)
     )
-
-    if "store_nbr" not in stock_data.columns:
-        stock_data["store_nbr"] = 1
-
-    stock_data["store_nbr"] = pd.to_numeric(
-        stock_data["store_nbr"], errors="coerce"
-    )
-
-    stock_data["current_stock"] = pd.to_numeric(
-        stock_data["current_stock"], errors="coerce"
-    )
-
-    if stock_data[
-        ["family", "store_nbr", "current_stock"]
-    ].isna().any().any():
-        fail(422, "Inventory file contains missing or invalid stock records.")
-
-    if (stock_data["family"] == "").any():
-        fail(422, "Inventory file contains an empty product name.")
-
-    if (stock_data["current_stock"] < 0).any():
-        fail(422, "Current stock cannot be negative.")
-
-    if (stock_data["store_nbr"] <= 0).any():
-        fail(422, "Store numbers must be positive.")
-
-    if (stock_data["store_nbr"] % 1 != 0).any():
-        fail(422, "Store numbers must be whole numbers.")
+    if invalid.any():
+        fail(422, "Inventory snapshot contains missing or invalid product, store, or stock values.")
 
     stock_data["store_nbr"] = stock_data["store_nbr"].astype(int)
 
-    optional_fields = ["unit_cost", "current_price"]
-
-    for field in optional_fields:
+    for field in ["unit_cost", "current_price", "selling_price", "lead_time_days", "pack_size"]:
         if field in stock_data.columns:
-            stock_data[field] = pd.to_numeric(
-                stock_data[field], errors="coerce"
-            )
+            stock_data[field] = pd.to_numeric(stock_data[field], errors="coerce")
+            invalid_values = stock_data[field].dropna()
+            if not np.isfinite(invalid_values).all() or (invalid_values < 0).any():
+                fail(422, f"{field} contains invalid or negative values.")
 
-            if (stock_data[field].dropna() < 0).any():
-                fail(422, f"{field} cannot be negative.")
+    # Select the latest dated row for each store/product combination.
+    if "date" in stock_data.columns:
+        stock_data["date"] = pd.to_datetime(stock_data["date"], errors="coerce")
+        stock_data = stock_data.dropna(subset=["date"]).sort_values("date")
+        stock_data = stock_data.drop_duplicates(["store_nbr", "family"], keep="last")
+    elif stock_data.duplicated(subset=["store_nbr", "family"]).any():
+        fail(422, "Inventory snapshot contains duplicate store/product rows. Keep one row per product per store.")
 
-    # Do not guess which duplicate row represents the real stock.
-    if stock_data.duplicated(
-        subset=["store_nbr", "family"]
-    ).any():
-        fail(
-            422,
-            "Inventory file contains duplicate store and product records. "
-            "Please keep one row per product per store."
-        )
-
+    synced = 0
+    movements = 0
     for _, row in stock_data.iterrows():
         item = db.query(Inventory).filter(
             Inventory.business_id == user.business_id,
@@ -468,34 +816,175 @@ def sync_inventory_snapshot(db, user, mapped):
             Inventory.family == str(row["family"])
         ).first()
 
+        new_stock = float(row["current_stock"])
         if item is None:
             item = Inventory(
                 id=str(uuid.uuid4()),
                 business_id=user.business_id,
                 store_nbr=int(row["store_nbr"]),
                 family=str(row["family"]),
-                current_stock=float(row["current_stock"]),
+                current_stock=new_stock,
                 unit_cost=0,
                 selling_price=0
             )
             db.add(item)
+            delta = new_stock
         else:
-            item.current_stock = float(row["current_stock"])
+            delta = new_stock - float(item.current_stock or 0)
+            item.current_stock = new_stock
             item.updated_at = datetime.utcnow()
 
-        if (
-            "unit_cost" in stock_data.columns
-            and pd.notna(row.get("unit_cost"))
-        ):
+        if "unit_cost" in stock_data.columns and pd.notna(row.get("unit_cost")):
             item.unit_cost = float(row["unit_cost"])
-
-        if (
-            "current_price" in stock_data.columns
-            and pd.notna(row.get("current_price"))
-        ):
+        if "current_price" in stock_data.columns and pd.notna(row.get("current_price")):
             item.selling_price = float(row["current_price"])
+        elif "selling_price" in stock_data.columns and pd.notna(row.get("selling_price")):
+            item.selling_price = float(row["selling_price"])
+        if "lead_time_days" in stock_data.columns and pd.notna(row.get("lead_time_days")):
+            lead = float(row["lead_time_days"])
+            if lead < 1 or not lead.is_integer():
+                fail(422, "lead_time_days must be a positive whole number.")
+            item.lead_time_days = int(lead)
+        if "pack_size" in stock_data.columns and pd.notna(row.get("pack_size")):
+            pack = float(row["pack_size"])
+            if pack <= 0:
+                fail(422, "pack_size must be greater than zero.")
+            item.pack_size = pack
+        if "supplier_name" in stock_data.columns and pd.notna(row.get("supplier_name")):
+            item.supplier_name = str(row["supplier_name"]).strip()[:150]
 
-    return len(stock_data)
+        if abs(delta) > 1e-9:
+            db.add(StockMovement(
+                id=str(uuid.uuid4()),
+                business_id=user.business_id,
+                inventory_id=item.id,
+                movement_type="stock_in" if delta > 0 else "stock_out",
+                quantity=abs(delta),
+                note=f"Stock snapshot imported from {source_name}."
+            ))
+            movements += 1
+        synced += 1
+
+    return {
+        "synced": synced,
+        "movements_recorded": movements,
+        "message": f"Inventory synchronized for {synced} store-product combinations."
+    }
+
+
+def normalize_inventory_upload(path):
+    """Convert an inventory support file to canonical OptiStock columns."""
+    raw = read_tabular_file(path)
+    recognized = recognize_columns(raw.columns)
+
+    def source(field):
+        matches = recognized.get(field) or []
+        return matches[0] if matches else None
+
+    mapping = {
+        "store_nbr": source("store_nbr"),
+        "family": source("family"),
+        "current_stock": source("current_stock"),
+        "unit_cost": source("unit_cost"),
+        "current_price": source("current_price"),
+        "lead_time_days": source("lead_time_days"),
+        "pack_size": source("pack_size"),
+        "supplier_name": source("supplier_name"),
+    }
+    if not mapping["store_nbr"]:
+        return None, "No store/branch column was supplied. OptiStock will not assume a store number."
+    if not mapping["family"] or not mapping["current_stock"]:
+        return None, "The inventory file must identify each product and its current stock."
+
+    normalized = pd.DataFrame(index=raw.index)
+    for target, column in mapping.items():
+        if column:
+            normalized[target] = raw[column]
+    return normalized, None
+
+
+def normalize_pricing_upload(path):
+    """Convert a pricing support file without inventing stock quantities."""
+    raw = read_tabular_file(path)
+    recognized = recognize_columns(raw.columns)
+
+    def source(field):
+        matches = recognized.get(field) or []
+        return matches[0] if matches else None
+
+    store_col = source("store_nbr")
+    family_col = source("family")
+    price_col = source("current_price")
+    if not store_col:
+        return None, "No store/branch column was supplied. OptiStock will not assume a store number."
+    if not family_col or not price_col:
+        return None, "The pricing file must identify the store, product and current selling price."
+
+    normalized = pd.DataFrame({
+        "store_nbr": raw[store_col],
+        "family": raw[family_col],
+        "current_price": raw[price_col],
+    })
+    for field in ["unit_cost", "supplier_name"]:
+        column = source(field)
+        if column:
+            normalized[field] = raw[column]
+    return normalized, None
+
+
+def sync_pricing_snapshot(db, user, mapped, source_name="uploaded pricing file"):
+    """Update price/cost attributes only for existing inventory records."""
+    if mapped is None or mapped.empty:
+        return {"updated": 0, "skipped": 0, "message": "No pricing rows were supplied."}
+    required = {"store_nbr", "family", "current_price"}
+    missing = required - set(mapped.columns)
+    if missing:
+        return {"updated": 0, "skipped": len(mapped), "message": "Missing pricing fields: " + ", ".join(sorted(missing))}
+
+    df = mapped.copy()
+    df["store_nbr"] = pd.to_numeric(df["store_nbr"], errors="coerce")
+    df["family"] = df["family"].astype("string").str.strip()
+    df["current_price"] = pd.to_numeric(df["current_price"], errors="coerce")
+    invalid = (
+        df["store_nbr"].isna() | (df["store_nbr"] <= 0) | (df["store_nbr"] % 1 != 0)
+        | df["family"].isna() | df["family"].eq("")
+        | df["current_price"].isna() | (df["current_price"] < 0)
+    )
+    if invalid.any():
+        fail(422, "Pricing file contains invalid store, product or price values.")
+    df["store_nbr"] = df["store_nbr"].astype(int)
+    if "unit_cost" in df.columns:
+        df["unit_cost"] = pd.to_numeric(df["unit_cost"], errors="coerce")
+        if (df["unit_cost"].dropna() < 0).any():
+            fail(422, "Unit cost cannot be negative.")
+    if df.duplicated(["store_nbr", "family"]).any():
+        fail(422, "Pricing file contains duplicate store/product records.")
+
+    updated = 0
+    skipped = 0
+    for _, row in df.iterrows():
+        item = db.query(Inventory).filter(
+            Inventory.business_id == user.business_id,
+            Inventory.store_nbr == int(row["store_nbr"]),
+            Inventory.family == str(row["family"])
+        ).first()
+        if item is None:
+            # Do not create an inventory row with an invented stock balance.
+            skipped += 1
+            continue
+        item.selling_price = float(row["current_price"])
+        if "unit_cost" in df.columns and pd.notna(row.get("unit_cost")):
+            item.unit_cost = float(row["unit_cost"])
+        if "supplier_name" in df.columns and pd.notna(row.get("supplier_name")):
+            item.supplier_name = str(row["supplier_name"]).strip()[:150]
+        item.updated_at = datetime.utcnow()
+        updated += 1
+
+    return {
+        "updated": updated,
+        "skipped": skipped,
+        "message": f"Pricing attributes updated for {updated} existing inventory items from {source_name}."
+    }
 
 # --------------------------------------------------
 # AUTHENTICATION
@@ -673,6 +1162,7 @@ def markets():
 # MULTI-FORMAT DATA UPLOAD
 # --------------------------------------------------
 
+
 @router.post("/upload")
 async def upload_csv(
     file: UploadFile = File(...),
@@ -707,12 +1197,12 @@ async def upload_csv(
         fail(413, "File exceeds the 200 MB limit.")
 
     upload_id = str(uuid.uuid4())
+    dataset_id = str(uuid.uuid4())
 
     folder = UPLOAD_DIR / user.business_id
     folder.mkdir(parents=True, exist_ok=True)
 
-    safe_extension = extension
-    original_path = folder / f"{upload_id}_original{safe_extension}"
+    original_path = folder / f"{upload_id}_original{extension}"
 
     try:
         original_path.write_bytes(content)
@@ -734,46 +1224,107 @@ async def upload_csv(
             "Could not read this file. Check its format and contents."
         )
 
-    record = Upload(
-        id=upload_id,
-        business_id=user.business_id,
-        user_id=user.id,
-        file_name=Path(file.filename).name,
-        country_code=country_code,
-        city=city or "Multiple",
-        original_path=str(original_path),
-        status="uploaded"
-    )
+    try:
+        detected_role = detect_file_role(df)
 
-    db.add(record)
-    db.commit()
+        batch = DatasetBatch(
+            id=dataset_id,
+            business_id=user.business_id,
+            user_id=user.id,
+            country_code=country_code,
+            city=city or "Multiple",
+            status="uploaded"
+        )
 
+        record = Upload(
+            id=upload_id,
+            business_id=user.business_id,
+            user_id=user.id,
+            file_name=Path(file.filename).name,
+            country_code=country_code,
+            city=city or "Multiple",
+            original_path=str(original_path),
+            status="uploaded",
+            dataset_id=dataset_id,
+            file_role=detected_role or "unknown",
+            detected_columns=json.dumps(
+                [str(column) for column in df.columns]
+            )
+        )
+
+        db.add(batch)
+        db.add(record)
+        db.commit()
+
+    except Exception as error:
+        db.rollback()
+
+        if original_path.exists():
+            original_path.unlink()
+
+        print("Upload database error:", repr(error))
+
+        fail(
+            500,
+            "The file was read, but its upload record could not be saved."
+        )
+
+    
     date_min = None
     date_max = None
 
-    if "date" in df.columns:
+    recognized = recognize_columns(df.columns)
+
+    # recognize_columns() returns a list of matching source headings.
+    # Use one actual source column at a time; selecting duplicate headings
+    # by name can return a DataFrame instead of a Series.
+    date_matches = recognized.get("date", [])
+    store_matches = recognized.get("store_nbr", [])
+    family_matches = recognized.get("family", [])
+
+    date_column = date_matches[0] if date_matches else None
+    store_column = store_matches[0] if store_matches else None
+    family_column = family_matches[0] if family_matches else None
+
+    def first_column_values(column_name):
+        if column_name is None:
+            return None
+        for position, heading in enumerate(df.columns):
+            if heading == column_name:
+                return df.iloc[:, position]
+        return None
+
+    date_values = first_column_values(date_column)
+    if date_values is not None:
         dates = pd.to_datetime(
-            df["date"], errors="coerce"
+            date_values,
+            errors="coerce"
         ).dropna()
 
         if not dates.empty:
             date_min = dates.min().strftime("%Y-%m-%d")
             date_max = dates.max().strftime("%Y-%m-%d")
 
+    store_values = first_column_values(store_column)
+    family_values = first_column_values(family_column)
+
+
     return {
         "upload_id": upload_id,
+        "dataset_id": dataset_id,
         "file_name": record.file_name,
         "file_type": extension,
+        "file_role": record.file_role,
         "rows": len(df),
         "date_min": date_min,
         "date_max": date_max,
         "stores_count": (
-            int(df["store_nbr"].nunique())
-            if "store_nbr" in df.columns else 0
+            int(store_values.nunique())
+            if store_values is not None else 0
         ),
         "families_count": (
-            int(df["family"].nunique())
-            if "family" in df.columns else 0
+            int(family_values.nunique())
+            if family_values is not None else 0
         ),
         "missing_values": int(df.isna().sum().sum()),
         "warnings": [],
@@ -936,288 +1487,521 @@ async def upload_folder(
 
 class MappingBody(BaseModel):
     upload_id: str
+
+    # Maps our standard field names to the
+    # actual column names in the uploaded file.
     mapping: dict[str, str | None] = Field(default_factory=dict)
+
+    # The user must clarify what a generic "sales"
+    # column represents.
+    sales_measure: str | None = None
+
+    # Required when the uploaded file has no
+    # store/branch column.
+    single_location_confirmed: bool = False
 
 
 
 @router.get("/upload/dataset/{dataset_id}")
+
 def review_dataset(
     dataset_id: str,
     user: User = Depends(current_user),
     db: Session = Depends(get_db)
 ):
-    batch = db.query(DatasetBatch).filter(
-        DatasetBatch.id == dataset_id,
-        DatasetBatch.business_id == user.business_id
-    ).first()
+    batch = (
+        db.query(DatasetBatch)
+        .filter(
+            DatasetBatch.id == dataset_id,
+            DatasetBatch.business_id == user.business_id
+        )
+        .first()
+    )
 
     if not batch:
-        fail(404, "Dataset not found.")
+        raise HTTPException(
+            status_code=404,
+            detail="Dataset batch not found."
+        )
 
-    uploads = db.query(Upload).filter(
-        Upload.dataset_id == dataset_id,
-        Upload.business_id == user.business_id
-    ).order_by(Upload.created_at.asc()).all()
+    uploads = (
+        db.query(Upload)
+        .filter(
+            Upload.dataset_id == dataset_id,
+            Upload.business_id == user.business_id
+        )
+        .all()
+    )
+
+    files = []
+
+    for upload in uploads:
+        # Do not show the generated processed file as an original upload.
+        if upload.file_name == "Processed sales dataset":
+            continue
+
+        try:
+            detected_columns = (
+                json.loads(upload.detected_columns)
+                if upload.detected_columns
+                else []
+            )
+        except (TypeError, json.JSONDecodeError):
+            detected_columns = []
+
+        files.append({
+            "upload_id": upload.id,
+            "file_name": upload.file_name,
+            "file_role": upload.file_role or "unknown",
+            "status": upload.status,
+            "rows_accepted": upload.rows_accepted,
+            "detected_columns": detected_columns,
+            "has_original_file": bool(
+                upload.original_path
+                and os.path.exists(upload.original_path)
+            ),
+            "has_mapped_file": bool(
+                upload.mapped_path
+                and os.path.exists(upload.mapped_path)
+            )
+        })
 
     return {
-        "dataset_id": batch.id,
-        "status": batch.status,
-        "country_code": batch.country_code,
-        "city": batch.city,
-        "files_count": len(uploads),
-        "files": [
-            {
-                "upload_id": item.id,
-                "file_name": item.file_name,
-                "file_role": item.file_role,
-                "status": item.status,
-                "columns": json.loads(item.detected_columns or "[]"),
-                "rows_accepted": item.rows_accepted
-            }
-            for item in uploads
-        ]
+        "dataset_id": dataset_id,
+        "dataset_status": batch.status,
+        "total_files": len(files),
+        "files": files
     }
 
-@router.post("/upload/dataset/{dataset_id}/mapping")
+
+def build_mapped_sales_frame(
+    df,
+    mapping,
+    sales_measure=None,
+    single_location_confirmed=False
+):
+    """
+    Convert an uploaded sales file into OptiStock's
+    standard format without inventing optional data.
+
+    Required:
+        date, family, sales
+
+    Also requires either:
+        - a real store/branch column, or
+        - explicit confirmation that this is one location.
+    """
+
+    recognized = recognize_columns(df.columns)
+
+    # Resolve the selected source columns.
+    def get_source(target):
+        selected = mapping.get(target)
+
+        if selected:
+            if selected not in df.columns:
+                raise ValueError(
+                    f"Selected column '{selected}' for "
+                    f"'{target}' does not exist."
+                )
+            return selected
+
+        matches = recognized.get(target) or []
+        return matches[0] if matches else None
+
+    date_col = get_source("date")
+    family_col = get_source("family")
+    store_col = get_source("store_nbr")
+
+    quantity_col = get_source("quantity_sold")
+    revenue_col = get_source("revenue")
+    generic_sales_col = get_source("sales")
+
+    if not date_col:
+        raise ValueError("A date column is required.")
+
+    if not family_col:
+        raise ValueError("A product or family column is required.")
+
+    # Determine which column represents the forecast target.
+    measure = (sales_measure or "").strip().lower()
+
+    if measure not in {"units", "revenue"}:
+        if quantity_col and not revenue_col and not generic_sales_col:
+            measure = "units"
+        elif revenue_col and not quantity_col and not generic_sales_col:
+            measure = "revenue"
+        else:
+            raise ValueError(
+                "Please confirm whether the selected sales "
+                "column represents units sold or revenue."
+            )
+
+    if measure == "units":
+        sales_col = quantity_col or generic_sales_col
+    else:
+        sales_col = revenue_col or generic_sales_col
+
+    if not sales_col:
+        raise ValueError(
+            f"No suitable column was selected for {measure}."
+        )
+
+    # Never silently invent a store or branch.
+    if not store_col and not single_location_confirmed:
+        raise ValueError(
+            "No store or branch column was found. "
+            "Confirm that this file represents one business location."
+        )
+
+    result = pd.DataFrame(index=df.index)
+
+    result["date"] = pd.to_datetime(
+        df[date_col],
+        errors="coerce"
+    )
+
+    result["family"] = (
+        df[family_col]
+        .astype("string")
+        .str.strip()
+    )
+
+    if store_col:
+        result["store_nbr"] = pd.to_numeric(
+            df[store_col],
+            errors="coerce"
+        )
+    else:
+        # Only used after explicit single-location confirmation.
+        result["store_nbr"] = 1
+
+    result["sales"] = pd.to_numeric(
+        df[sales_col],
+        errors="coerce"
+    )
+
+    result["sales_measure"] = measure
+
+    # Preserve optional fields only when actually supplied.
+    optional_mapping = {
+        "onpromotion": ["onpromotion", "promotion"],
+        "revenue": ["revenue", "sales_value"],
+        "current_stock": ["current_stock"],
+        "current_price": ["current_price"],
+        "unit_cost": ["unit_cost"],
+        "lead_time_days": ["lead_time_days"],
+        "pack_size": ["pack_size"],
+        "supplier_name": ["supplier_name"],
+    }
+
+    for target, candidates in optional_mapping.items():
+        source = mapping.get(target)
+
+        if source and source not in df.columns:
+            raise ValueError(
+                f"Selected optional column '{source}' does not exist."
+            )
+
+        if not source:
+            for candidate in candidates:
+                matches = recognized.get(candidate) or []
+                source = matches[0] if matches else None
+                if source:
+                    break
+
+        if source:
+            result[target] = df[source]
+
+    # Validate essential records.
+    invalid = (
+        result["date"].isna()
+        | result["family"].isna()
+        | result["family"].eq("")
+        | result["store_nbr"].isna()
+        | result["sales"].isna()
+    )
+
+    if invalid.any():
+        raise ValueError(
+            f"{int(invalid.sum())} rows contain invalid date, "
+            "product, store, or sales values. Correct the data "
+            "before processing."
+        )
+
+    if (result["sales"] < 0).any():
+        raise ValueError(
+            "Negative sales values were found. "
+            "Please review the uploaded file."
+        )
+
+    if (result["store_nbr"] <= 0).any():
+        raise ValueError(
+            "Store or branch identifiers must be positive numbers."
+        )
+
+    if not np.isfinite(result["sales"]).all():
+        raise ValueError("Sales contains infinite or invalid values.")
+
+    result["store_nbr"] = result["store_nbr"].astype(int)
+
+    return result.reset_index(drop=True)
+
+
+@router.post("/upload/dataset/{dataset_id}/map")
 def map_dataset_files(
     dataset_id: str,
     user: User = Depends(current_user),
     db: Session = Depends(get_db)
 ):
-    batch = db.query(DatasetBatch).filter(
-        DatasetBatch.id == dataset_id,
-        DatasetBatch.business_id == user.business_id
-    ).first()
+    batch = (
+        db.query(DatasetBatch)
+        .filter(
+            DatasetBatch.id == dataset_id,
+            DatasetBatch.business_id == user.business_id
+        )
+        .first()
+    )
 
     if not batch:
-        fail(404, "Dataset not found.")
+        raise HTTPException(
+            status_code=404,
+            detail="Dataset batch not found."
+        )
 
-    uploads = db.query(Upload).filter(
-        Upload.dataset_id == dataset_id,
-        Upload.business_id == user.business_id
-    ).all()
+    uploads = (
+        db.query(Upload)
+        .filter(
+            Upload.dataset_id == dataset_id,
+            Upload.business_id == user.business_id
+        )
+        .all()
+    )
 
     if not uploads:
-        fail(404, "No files found in this dataset.")
-
-    aliases = {
-        "date": ["date", "sale_date", "transaction_date", "order_date"],
-        "sales": ["sales", "quantity", "qty", "units_sold", "quantity_sold"],
-        "family": ["family", "product", "product_name", "item", "item_name", "category", "sku"],
-        "store_nbr": ["store_nbr", "store", "store_id", "shop_id", "branch_id"],
-        "transactions": ["transactions", "transaction_count", "total_transactions"],
-        "onpromotion": ["onpromotion", "promotion", "discount"],
-        "city": ["city", "town", "location", "store_city"],
-        "state": ["state", "province"],
-        "type": ["type", "store_type", "holiday_type"],
-        "cluster": ["cluster"],
-        "locale": ["locale"],
-        "description": ["description", "holiday_name"],
-        "transferred": ["transferred"],
-        "dcoilwtico": ["dcoilwtico", "oil_price", "oil"],
-        "current_stock": ["current_stock", "stock", "stock_quantity", "inventory", "available_stock"],
-        "current_price": ["current_price", "selling_price", "price", "unit_price"],
-        "unit_cost": ["unit_cost", "purchase_price", "cost", "cost_price"],
-        "lead_time_days": ["lead_time_days", "lead_time"],
-        "pack_size": ["pack_size", "package_size"],
-        "supplier_name": ["supplier_name", "supplier", "vendor"]
-    }
+        raise HTTPException(
+            status_code=404,
+            detail="No uploaded files were found in this dataset."
+        )
 
     results = []
+    sales_history_found = False
+    requires_review = False
 
     for upload in uploads:
-        try:
-            source = read_tabular_file(upload.original_path)
-        except Exception:
-            fail(400, f"Could not read {upload.file_name}.")
-
-        column_lookup = {
-            str(column).strip().lower(): column
-            for column in source.columns
-        }
-
-        selected = {}
-
-        for target, possible_names in aliases.items():
-            for alias in possible_names:
-                if alias in column_lookup:
-                    selected[target] = source[column_lookup[alias]]
-                    break
-
-        mapped = pd.DataFrame(selected)
-
-        # Identify the file using its normalized columns.
-        columns = set(mapped.columns)
-
-        if {"date", "family", "sales"}.issubset(columns):
-            role = "sales_history"
-
-            mapped["date"] = pd.to_datetime(
-                mapped["date"], errors="coerce"
-            )
-            mapped["sales"] = pd.to_numeric(
-                mapped["sales"], errors="coerce"
-            )
-            mapped["family"] = mapped["family"].astype("string").str.strip()
-
-            if "store_nbr" not in mapped.columns:
-                mapped["store_nbr"] = 1
-
-            mapped["store_nbr"] = pd.to_numeric(
-                mapped["store_nbr"], errors="coerce"
-            )
-
-            if "onpromotion" not in mapped.columns:
-                mapped["onpromotion"] = 0
-
-            mapped = mapped.dropna(
-                subset=["date", "sales", "family", "store_nbr"]
-            ).copy()
-
-            mapped = mapped[mapped["family"] != ""]
-
-            if mapped.empty:
-                fail(422, f"{upload.file_name} has no valid sales records.")
-
-            if (mapped["sales"] < 0).any():
-                fail(422, f"{upload.file_name} contains negative sales.")
-
-            mapped["store_nbr"] = mapped["store_nbr"].astype(int)
-            mapped["onpromotion"] = pd.to_numeric(
-                mapped["onpromotion"], errors="coerce"
-            ).fillna(0)
-
-            mapped["date"] = mapped["date"].dt.strftime("%Y-%m-%d")
-
-        elif {"date", "store_nbr", "transactions"}.issubset(columns):
-            role = "transactions"
-            mapped["date"] = pd.to_datetime(
-                mapped["date"], errors="coerce"
-            )
-            mapped["transactions"] = pd.to_numeric(
-                mapped["transactions"], errors="coerce"
-            )
-            mapped["store_nbr"] = pd.to_numeric(
-                mapped["store_nbr"], errors="coerce"
-            )
-            mapped = mapped.dropna(
-                subset=["date", "store_nbr", "transactions"]
-            ).copy()
-            mapped["date"] = mapped["date"].dt.strftime("%Y-%m-%d")
-            mapped["store_nbr"] = mapped["store_nbr"].astype(int)
-
-        elif {"date", "type"}.issubset(columns) and "locale" in columns:
-            role = "holiday_calendar"
-            mapped["date"] = pd.to_datetime(
-                mapped["date"], errors="coerce"
-            )
-            mapped = mapped.dropna(subset=["date"]).copy()
-            mapped["date"] = mapped["date"].dt.strftime("%Y-%m-%d")
-
-        elif {"date", "dcoilwtico"}.issubset(columns):
-            role = "oil_prices"
-            mapped["date"] = pd.to_datetime(
-                mapped["date"], errors="coerce"
-            )
-            mapped["dcoilwtico"] = pd.to_numeric(
-                mapped["dcoilwtico"], errors="coerce"
-            )
-            mapped = mapped.dropna(subset=["date"]).copy()
-            mapped["date"] = mapped["date"].dt.strftime("%Y-%m-%d")
-
-        elif "store_nbr" in columns and (
-            "city" in columns or "state" in columns or "cluster" in columns
+        if not upload.original_path or not os.path.exists(
+            upload.original_path
         ):
-            role = "store_info"
+            upload.status = "needs_review"
+            requires_review = True
 
-        elif "current_stock" in columns and "family" in columns:
-            role = "inventory"
-
-            mapped["family"] = (
-                mapped["family"].astype("string").str.strip()
-            )
-
-            mapped["current_stock"] = pd.to_numeric(
-                mapped["current_stock"], errors="coerce"
-            )
-
-            if "store_nbr" not in mapped.columns:
-                mapped["store_nbr"] = 1
-
-            mapped["store_nbr"] = pd.to_numeric(
-                        mapped["store_nbr"], errors="coerce"
-            )
-
-            if "unit_cost" in mapped.columns:
-                mapped["unit_cost"] = pd.to_numeric(
-                    mapped["unit_cost"], errors="coerce"
-                )
-
-            if "current_price" in mapped.columns:
-                mapped["current_price"] = pd.to_numeric(
-                    mapped["current_price"], errors="coerce"
-                )
-
-        elif "current_price" in columns and "family" in columns:
-            role = "pricing"
-
-        else:
-            role = "unknown"
-
-        if role == "unknown":
-            upload.file_role = role
-            upload.status = "uploaded"
             results.append({
+                "upload_id": upload.id,
                 "file_name": upload.file_name,
-                "file_role": role,
+                "file_role": upload.file_role or "unknown",
                 "status": "needs_review",
-                "message": "Could not identify this file automatically."
+                "reason": "Original file could not be found."
             })
             continue
 
-        if mapped.empty:
-            fail(422, f"{upload.file_name} has no valid records.")
+        try:
+            df = read_tabular_file(upload.original_path)
+            role = detect_file_role(df)
 
-        mapped_path = Path(upload.original_path).with_name(
-            f"{upload.id}_mapped.csv"
-        )
+            upload.file_role = role
+            upload.detected_columns = json.dumps(
+                [str(column) for column in df.columns]
+            )
 
-        mapped.to_csv(mapped_path, index=False)
+            # Supporting files are kept separate from sales history.
+            if role in {
+                "transactions",
+                "holiday_calendar",
+                "oil_prices",
+                "store_info",
+                "inventory",
+                "pricing"
+            }:
+                upload.mapped_path = upload.original_path
+                upload.status = "ready"
 
-        if role == "inventory":
-            sync_inventory_snapshot(db, user, mapped)
+                results.append({
+                    "upload_id": upload.id,
+                    "file_name": upload.file_name,
+                    "file_role": role,
+                    "status": "ready",
+                    "rows_accepted": len(df),
+                    "message": "Supporting file recognized and preserved."
+                })
+                continue
 
-        upload.file_role = role
-        upload.mapped_path = str(mapped_path)
-        upload.status = "ready"
-        upload.rows_accepted = len(mapped)
+            if role != "sales_history":
+                upload.status = "needs_review"
+                upload.mapped_path = None
+                requires_review = True
 
-        results.append({
-            "file_name": upload.file_name,
-            "file_role": role,
-            "status": "ready",
-            "rows_accepted": len(mapped),
-            "columns": list(mapped.columns)
-        })
+                results.append({
+                    "upload_id": upload.id,
+                    "file_name": upload.file_name,
+                    "file_role": role or "unknown",
+                    "status": "needs_review",
+                    "reason": (
+                        "OptiStock could not confidently identify "
+                        "this file's purpose."
+                    )
+                })
+                continue
 
-    has_sales = any(
-        item.file_role == "sales_history" and item.status == "ready"
-        for item in uploads
+            sales_history_found = True
+
+            recognized = recognize_columns(df.columns)
+
+            def first_match(field):
+                matches = recognized.get(field) or []
+                return matches[0] if matches else None
+
+            quantity_col = first_match("quantity_sold")
+            revenue_col = first_match("revenue")
+            generic_sales_col = first_match("sales")
+            store_col = first_match("store_nbr")
+
+            # Prefer an explicitly named quantity column.
+            # Revenue is retained as an optional field.
+            if quantity_col:
+                measure = "units"
+            elif revenue_col:
+                measure = "revenue"
+            else:
+                measure = None
+
+            reasons = []
+
+            if not measure and generic_sales_col:
+                reasons.append(
+                    "Please confirm whether the generic sales "
+                    "column represents units or revenue."
+                )
+
+            if not store_col:
+                reasons.append(
+                    "No store or branch column was found. "
+                    "Please confirm whether this is a single-location file."
+                )
+
+            if reasons:
+                upload.status = "needs_review"
+                upload.mapped_path = None
+                requires_review = True
+
+                results.append({
+                    "upload_id": upload.id,
+                    "file_name": upload.file_name,
+                    "file_role": "sales_history",
+                    "status": "needs_review",
+                    "reasons": reasons,
+                    "mapping_options": {
+                        "date": first_match("date"),
+                        "family": first_match("family"),
+                        "quantity_sold": quantity_col,
+                        "revenue": revenue_col,
+                        "sales": generic_sales_col,
+                        "store_nbr": store_col
+                    },
+                    "available_sales_measures": (
+                        ["units", "revenue"]
+                        if generic_sales_col
+                        else []
+                    ),
+                    "requires_single_location_confirmation": (
+                        store_col is None
+                    )
+                })
+                continue
+
+            # Build a mapping from recognized canonical fields.
+            mapping = {
+                "date": first_match("date"),
+                "family": first_match("family"),
+                "store_nbr": store_col,
+                "quantity_sold": quantity_col,
+                "revenue": revenue_col,
+                "sales": generic_sales_col
+            }
+
+            mapped_df = build_mapped_sales_frame(
+                df=df,
+                mapping=mapping,
+                sales_measure=measure,
+                single_location_confirmed=False
+            )
+
+            mapped_path = os.path.join(
+                UPLOAD_DIR,
+                f"{upload.id}_mapped.csv"
+            )
+
+            os.makedirs(UPLOAD_DIR, exist_ok=True)
+            mapped_df.to_csv(mapped_path, index=False)
+
+            upload.mapped_path = mapped_path
+            upload.status = "ready"
+            upload.rows_accepted = len(mapped_df)
+
+            results.append({
+                "upload_id": upload.id,
+                "file_name": upload.file_name,
+                "file_role": "sales_history",
+                "status": "ready",
+                "sales_measure": measure,
+                "rows_accepted": len(mapped_df),
+                "message": "Sales history mapped automatically."
+            })
+
+        except ValueError as exc:
+            upload.status = "needs_review"
+            upload.mapped_path = None
+            requires_review = True
+
+            results.append({
+                "upload_id": upload.id,
+                "file_name": upload.file_name,
+                "file_role": upload.file_role or "unknown",
+                "status": "needs_review",
+                "reason": str(exc)
+            })
+
+        except Exception as exc:
+            db.rollback()
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    f"Error while mapping {upload.file_name}: {str(exc)}"
+                )
+            )
+
+    useful_support_found = any(
+        upload.file_role in {"inventory", "pricing"}
+        and upload.status == "ready"
+        for upload in uploads
     )
+    if not sales_history_found and not useful_support_found:
+        requires_review = True
 
-    batch.status = "mapped" if has_sales else "needs_review"
+    batch.status = "needs_review" if requires_review else "mapped"
 
     db.commit()
 
     return {
         "dataset_id": dataset_id,
         "status": batch.status,
-        "sales_history_found": has_sales,
+        "sales_history_found": sales_history_found,
+        "requires_review": requires_review,
+        "files_processed": len(results),
         "files": results,
         "message": (
-            "Dataset files mapped successfully."
-            if has_sales
-            else "A valid sales history file is required for forecasting."
+            "Some files need your confirmation before processing."
+            if requires_review
+            else "All files were mapped successfully."
         )
     }
 
@@ -1228,263 +2012,86 @@ def confirm_mapping(
     user: User = Depends(current_user),
     db: Session = Depends(get_db)
 ):
-    upload = db.query(Upload).filter(
-        Upload.id == body.upload_id,
-        Upload.business_id == user.business_id
-    ).first()
+    upload = (
+        db.query(Upload)
+        .filter(
+            Upload.id == body.upload_id,
+            Upload.business_id == user.business_id
+        )
+        .first()
+    )
 
     if not upload:
-        fail(404, "Upload not found.")
+        raise HTTPException(
+            status_code=404,
+            detail="Upload not found."
+        )
+
+    if not upload.original_path or not os.path.exists(upload.original_path):
+        raise HTTPException(
+            status_code=404,
+            detail="Original uploaded file could not be found."
+        )
 
     try:
-        source = read_tabular_file(upload.original_path)
-    except Exception:
-        fail(400, "Could not read uploaded file.")
+        # Read the original file, not a previously mapped version.
+        df = read_tabular_file(upload.original_path)
 
-    # Match common column names used by different shops.
-    aliases = {
-        "city": [
-            "city", "town", "location", "branch_city",
-            "store_city", "shop_city"
-        ],
-        "date": [
-            "date", "sale_date", "transaction_date", "order_date"
-        ],
-        "sales": [
-            "sales", "quantity", "qty", "units_sold",
-            "quantity_sold", "sales_quantity"
-        ],
-        "family": [
-            "family", "product", "product_name",
-            "item", "item_name", "category", "sku"
-        ],
-        "store_nbr": [
-            "store_nbr", "store", "store_id",
-            "shop_id", "branch_id"
-        ],
-        "onpromotion": [
-            "onpromotion", "promotion", "discount"
-        ],
-        "current_price": [
-            "current_price", "selling_price", "price", "unit_price"
-        ],
-        "unit_cost": [
-            "unit_cost", "purchase_price", "cost", "cost_price"
-        ],
-        "current_stock": [
-            "current_stock", "stock", "stock_quantity",
-            "inventory", "available_stock"
-        ],
-        "lead_time_days": [
-            "lead_time_days", "lead_time"
-        ],
-        "pack_size": [
-            "pack_size", "package_size"
-        ],
-        "supplier_name": [
-            "supplier_name", "supplier", "vendor"
-        ]
-    }
-
-        # Case-insensitive column matching.
-    column_lookup = {
-        str(column).strip().lower(): column
-        for column in source.columns
-    }
-
-    selected = {}
-
-    for target, possible_names in aliases.items():
-        if target in body.mapping:
-            requested = body.mapping[target]
-
-            if requested is None or not requested.strip():
-                continue
-
-            if requested not in source.columns:
-                fail(422, f"Column '{requested}' was not found.")
-
-            selected[target] = source[requested]
-            continue
-
-        for alias in possible_names:
-            if alias in column_lookup:
-                selected[target] = source[column_lookup[alias]]
-                break
-
-
-    # Date, product and sales are needed for historical ML forecasting.
-    required = ["date", "family", "sales"]
-
-    missing = [field for field in required if field not in selected]
-
-    if missing:
-        fail(
-            422,
-            "Missing forecasting columns: " + ", ".join(missing) +
-            ". Please map date, product and sales/quantity."
+        # Build the standard sales-history structure.
+        mapped_df = build_mapped_sales_frame(
+            df=df,
+            mapping=body.mapping,
+            sales_measure=body.sales_measure,
+            single_location_confirmed=body.single_location_confirmed
         )
 
-    clean = pd.DataFrame(selected)
+        # Save the mapped file separately.
+        os.makedirs(UPLOAD_DIR, exist_ok=True)
 
-    clean["date"] = pd.to_datetime(
-        clean["date"], errors="coerce"
-    )
-
-    clean["sales"] = pd.to_numeric(
-        clean["sales"], errors="coerce"
-    )
-
-    clean["family"] = (
-        clean["family"].astype("string").str.strip()
-    )
-
-    # Preserve city values from the uploaded file.
-    # If no city column exists, use the selected upload city.
-    if "city" in clean.columns:
-        clean["city"] = (
-            clean["city"].astype("string").str.strip()
+        mapped_path = os.path.join(
+            UPLOAD_DIR,
+            f"{upload.id}_mapped.csv"
         )
 
-        clean["city"] = clean["city"].replace("", pd.NA)
+        mapped_df.to_csv(mapped_path, index=False)
 
-        fallback_city = (
-            upload.city
-            if upload.city != "Multiple"
-            else "Unknown"
+        # Update the upload record only after successful validation.
+        upload.mapped_path = mapped_path
+        upload.file_role = "sales_history"
+        upload.status = "ready"
+        upload.rows_accepted = len(mapped_df)
+        upload.detected_columns = json.dumps(
+            [str(column) for column in df.columns]
         )
 
-        clean["city"] = clean["city"].fillna(fallback_city)
+        db.commit()
+        db.refresh(upload)
 
-    else:
-        clean["city"] = (
-            upload.city if upload.city != "Multiple" else "Unknown"
+        return {
+            "status": "ready",
+            "message": "Sales file mapped and validated successfully.",
+            "upload_id": upload.id,
+            "file_role": upload.file_role,
+            "sales_measure": body.sales_measure or mapped_df[
+                "sales_measure"
+            ].iloc[0],
+            "rows_accepted": len(mapped_df),
+            "columns": list(mapped_df.columns)
+        }
+
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=400,
+            detail=str(exc)
         )
 
-    # A single-shop business does not need a store ID.
-    if "store_nbr" not in clean.columns:
-        clean["store_nbr"] = 1
-    else:
-        clean["store_nbr"] = pd.to_numeric(
-            clean["store_nbr"], errors="coerce"
-        ).fillna(1)
-
-    # Optional numerical attributes.
-    numeric_optional = [
-        "onpromotion", "current_price", "unit_cost",
-        "current_stock", "lead_time_days", "pack_size"
-    ]
-
-    for field in numeric_optional:
-        if field in clean.columns:
-            clean[field] = pd.to_numeric(
-                clean[field], errors="coerce"
-            )
-
-    clean = clean.dropna(
-        subset=["date", "sales", "family", "store_nbr"]
-    ).copy()
-
-    clean = clean[clean["family"] != ""]
-
-    if clean.empty:
-        fail(422, "No valid rows found.")
-
-    if (clean["sales"] < 0).any():
-        fail(422, "Sales cannot be negative.")
-
-    clean["store_nbr"] = clean["store_nbr"].astype(int)
-    clean["date"] = clean["date"].dt.strftime("%Y-%m-%d")
-
-    # Missing promotion information means no promotion.
-    if "onpromotion" not in clean.columns:
-        clean["onpromotion"] = 0
-    else:
-        clean["onpromotion"] = clean["onpromotion"].fillna(0)
-
-    
-    mapped_path = Path(upload.original_path).with_name(
-        f"{upload.id}_mapped.csv"
-    )
-
-    clean.to_csv(mapped_path, index=False)
-
-    upload.mapped_path = str(mapped_path)
-    upload.status = "ready"
-    upload.file_role = "sales_history"
-    upload.rows_accepted = len(clean)
-
-    # Sync uploaded stock snapshots into this business's inventory.
-    # Use the latest dated non-empty value for each store and product.
-    if "current_stock" in clean.columns:
-        stock_data = clean.sort_values("date").copy()
-
-        for (store_nbr, family), group in stock_data.groupby(
-            ["store_nbr", "family"]
-        ):
-            stock_values = group.dropna(subset=["current_stock"])
-
-            # Do not create or overwrite inventory without an actual
-            # stock value in the uploaded data.
-            if stock_values.empty:
-                continue
-
-            latest = stock_values.iloc[-1]
-
-            item = db.query(Inventory).filter(
-                Inventory.business_id == user.business_id,
-                Inventory.store_nbr == int(store_nbr),
-                Inventory.family == str(family)
-            ).first()
-
-            if item:
-                item.current_stock = float(latest["current_stock"])
-                item.updated_at = datetime.utcnow()
-            else:
-                item = Inventory(
-                    id=str(uuid.uuid4()),
-                    business_id=user.business_id,
-                    store_nbr=int(store_nbr),
-                    family=str(family),
-                    current_stock=float(latest["current_stock"]),
-                    unit_cost=0,
-                    selling_price=0
-                )
-                db.add(item)
-
-            # Update costs and prices only when the upload provides values.
-            if "unit_cost" in group.columns:
-                values = group.dropna(subset=["unit_cost"])
-                if not values.empty:
-                    item.unit_cost = float(
-                        values.sort_values("date").iloc[-1]["unit_cost"]
-                    )
-
-            if "current_price" in group.columns:
-                values = group.dropna(subset=["current_price"])
-                if not values.empty:
-                    item.selling_price = float(
-                        values.sort_values("date").iloc[-1]["current_price"]
-                    )
-
-    db.commit()
-
-
-    return {
-        "status": "ready",
-        "upload_id": upload.id,
-        "rows_accepted": len(clean),
-        "rows_rejected": len(source) - len(clean),
-        "columns": list(clean.columns),
-        "cities_detected": sorted(
-            clean["city"].dropna().unique().tolist()
-        ),
-        "optional_attributes_detected": [
-            field for field in aliases
-            if field in clean.columns
-        ],
-        "message": "Business data validated successfully."
-    }
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail=f"Could not process the uploaded file: {str(exc)}"
+        )
 
 
 # --------------------------------------------------
@@ -1698,161 +2305,428 @@ def combine_uploads(
         "message": "All validated files were combined successfully."
     }
 
+
+
 @router.post("/upload/dataset/{dataset_id}/process")
 def process_dataset(
     dataset_id: str,
     user: User = Depends(current_user),
     db: Session = Depends(get_db)
 ):
-    batch = db.query(DatasetBatch).filter(
-        DatasetBatch.id == dataset_id,
-        DatasetBatch.business_id == user.business_id
-    ).first()
+    batch = (
+        db.query(DatasetBatch)
+        .filter(
+            DatasetBatch.id == dataset_id,
+            DatasetBatch.business_id == user.business_id
+        )
+        .first()
+    )
 
     if not batch:
-        fail(404, "Dataset not found.")
+        raise HTTPException(
+            status_code=404,
+            detail="Dataset batch not found."
+        )
 
-    uploads = db.query(Upload).filter(
-        Upload.dataset_id == dataset_id,
-        Upload.business_id == user.business_id,
-        Upload.file_role == "sales_history",
-        Upload.status == "ready"
-    ).all()
+    uploads = (
+        db.query(Upload)
+        .filter(
+            Upload.dataset_id == dataset_id,
+            Upload.business_id == user.business_id
+        )
+        .all()
+    )
 
-    if not uploads:
-        fail(422, "No validated sales history file found.")
+    # Only original sales-history files are combined.
+    sales_uploads = [
+        upload for upload in uploads
+        if upload.file_role == "sales_history"
+        and upload.file_name != "Processed sales dataset"
+    ]
+
+    if not sales_uploads:
+        support_uploads = [
+            upload for upload in uploads
+            if upload.file_role in {"inventory", "pricing"}
+            and upload.status == "ready"
+            and upload.mapped_path
+            and os.path.exists(upload.mapped_path)
+        ]
+        if not support_uploads:
+            raise HTTPException(
+                status_code=400,
+                detail="No usable sales, inventory, or pricing files were found. Check the detected columns and upload a supported dataset."
+            )
+
+        inventory_results = []
+        for support_upload in support_uploads:
+            try:
+                if support_upload.file_role == "inventory":
+                    normalized, warning = normalize_inventory_upload(support_upload.mapped_path)
+                    if warning:
+                        inventory_results.append({"source": support_upload.file_name, "status": "unavailable", "message": warning})
+                        continue
+                    result = sync_inventory_snapshot(db, user, normalized, source_name=support_upload.file_name)
+                else:
+                    normalized, warning = normalize_pricing_upload(support_upload.mapped_path)
+                    if warning:
+                        inventory_results.append({"source": support_upload.file_name, "status": "unavailable", "message": warning})
+                        continue
+                    result = sync_pricing_snapshot(db, user, normalized, source_name=support_upload.file_name)
+                inventory_results.append({"source": support_upload.file_name, "status": "processed", **result})
+            except Exception as exc:
+                inventory_results.append({"source": support_upload.file_name, "status": "unavailable", "message": str(exc)})
+        batch.status = "processed"
+        db.commit()
+        return {
+            "status": "processed",
+            "dataset_id": dataset_id,
+            "source_files": len(support_uploads),
+            "rows_before_aggregation": 0,
+            "rows_after_aggregation": 0,
+            "inventory_sync": inventory_results,
+            "message": "Inventory and/or pricing files were processed. Forecasting is unavailable until sales history is uploaded."
+        }
+
+    # Do not process files that have not passed mapping review.
+    not_ready = [
+        upload.file_name
+        for upload in sales_uploads
+        if upload.status != "ready"
+        or not upload.mapped_path
+        or not os.path.exists(upload.mapped_path)
+    ]
+
+    if not_ready:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": (
+                    "Some sales files still need mapping or validation. "
+                    "Confirm them before processing."
+                ),
+                "files": not_ready
+            }
+        )
 
     frames = []
-    explicit_store_ids = set()
-    store_aliases = {
-        "store_nbr", "store", "store_id", "shop_id", "branch_id"
-    }
 
-    # Read sales files and identify their original store IDs.
-    for upload in uploads:
+    for upload in sales_uploads:
         try:
             df = pd.read_csv(upload.mapped_path)
-            original = read_tabular_file(upload.original_path)
-        except Exception:
-            fail(400, f"Could not read {upload.file_name}.")
+        except Exception as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Could not read mapped file "
+                    f"{upload.file_name}: {str(exc)}"
+                )
+            )
 
-        required = {"date", "family", "sales", "store_nbr"}
+        required = {
+            "date",
+            "family",
+            "store_nbr",
+            "sales",
+            "sales_measure"
+        }
 
-        if not required.issubset(df.columns):
-            fail(422, f"{upload.file_name} is missing sales columns.")
+        missing = required - set(df.columns)
 
-        has_store_id = any(
-            str(column).strip().lower() in store_aliases
-            for column in original.columns
+        if missing:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "message": (
+                        f"Mapped file {upload.file_name} "
+                        "is missing required fields."
+                    ),
+                    "missing_columns": sorted(missing)
+                }
+            )
+
+        df["date"] = pd.to_datetime(
+            df["date"],
+            errors="coerce"
         )
 
-        df["date"] = pd.to_datetime(df["date"], errors="coerce")
-        df["sales"] = pd.to_numeric(df["sales"], errors="coerce")
+        df["family"] = (
+            df["family"]
+            .astype("string")
+            .str.strip()
+        )
+
         df["store_nbr"] = pd.to_numeric(
-            df["store_nbr"], errors="coerce"
+            df["store_nbr"],
+            errors="coerce"
         )
-        df["family"] = df["family"].astype("string").str.strip()
 
-        df = df.dropna(
-            subset=["date", "sales", "store_nbr", "family"]
-        ).copy()
+        df["sales"] = pd.to_numeric(
+            df["sales"],
+            errors="coerce"
+        )
 
-        df = df[df["family"] != ""]
+        df["sales_measure"] = (
+            df["sales_measure"]
+            .astype("string")
+            .str.strip()
+            .str.lower()
+        )
 
-        if df.empty:
-            fail(422, f"{upload.file_name} has no valid sales records.")
+        invalid = (
+            df["date"].isna()
+            | df["family"].isna()
+            | df["family"].eq("")
+            | df["store_nbr"].isna()
+            | df["sales"].isna()
+            | ~df["sales_measure"].isin(["units", "revenue"])
+        )
+
+        if invalid.any():
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Mapped file {upload.file_name} contains "
+                    f"{int(invalid.sum())} invalid rows."
+                )
+            )
 
         if (df["sales"] < 0).any():
-            fail(422, f"{upload.file_name} contains negative sales.")
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Negative sales values found in "
+                    f"{upload.file_name}."
+                )
+            )
+
+        if (df["store_nbr"] <= 0).any():
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Invalid store identifiers found in "
+                    f"{upload.file_name}."
+                )
+            )
 
         df["store_nbr"] = df["store_nbr"].astype(int)
 
-        if has_store_id:
-            explicit_store_ids.update(
-                df["store_nbr"].unique().tolist()
-            )
-
-        if "onpromotion" not in df.columns:
-            df["onpromotion"] = 0
-
-        df["onpromotion"] = pd.to_numeric(
-            df["onpromotion"], errors="coerce"
-        ).fillna(0)
-
-        frames.append({
-            "data": df,
-            "has_store_id": has_store_id
-        })
-
-    # Give each file without a store ID its own store number.
-    next_store_id = 1
-
-    for entry in frames:
-        if not entry["has_store_id"]:
-            while next_store_id in explicit_store_ids:
-                next_store_id += 1
-
-            entry["data"]["store_nbr"] = next_store_id
-            explicit_store_ids.add(next_store_id)
-            next_store_id += 1
+        frames.append(df)
 
     combined = pd.concat(
-        [entry["data"] for entry in frames],
-        ignore_index=True
+        frames,
+        ignore_index=True,
+        sort=False
     )
 
-    # Aggregate duplicate daily records for each store and product.
-    combined = (
-        combined.groupby(
-            ["date", "store_nbr", "family"],
-            as_index=False
+    # One processed dataset cannot mix units and revenue targets.
+    measures = set(
+        combined["sales_measure"].dropna().unique()
+    )
+
+    if len(measures) != 1:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "message": (
+                    "Your sales files contain different sales "
+                    "measurements. OptiStock cannot combine units "
+                    "and revenue into one forecasting target."
+                ),
+                "detected_measures": sorted(measures)
+            }
         )
-        .agg({
-            "sales": "sum",
-            "onpromotion": "max"
-        })
+
+    # Sort before aggregation so that last() uses the latest
+    # available record for optional snapshot-like fields.
+    combined = combined.sort_values("date")
+
+    group_columns = [
+        "date",
+        "store_nbr",
+        "family",
+        "sales_measure"
+    ]
+
+    aggregation = {
+        "sales": lambda values: values.sum(min_count=1)
+    }
+
+    # Sum optional revenue without converting all-missing groups to 0.
+    if "revenue" in combined.columns:
+        aggregation["revenue"] = (
+            lambda values: values.sum(min_count=1)
+        )
+
+    # Promotion is a daily indicator. Preserve missing values
+    # instead of automatically treating them as no promotion.
+    if "onpromotion" in combined.columns:
+        aggregation["onpromotion"] = "max"
+
+    # These fields are snapshots or business attributes, not
+    # quantities to add across duplicate sales rows.
+    for column in [
+        "current_stock",
+        "current_price",
+        "unit_cost",
+        "lead_time_days",
+        "pack_size",
+        "supplier_name"
+    ]:
+        if column in combined.columns:
+            aggregation[column] = "last"
+
+    processed = (
+        combined
+        .groupby(
+            group_columns,
+            as_index=False,
+            dropna=False
+        )
+        .agg(aggregation)
     )
 
-    combined["date"] = combined["date"].dt.strftime("%Y-%m-%d")
+    if processed.empty:
+        raise HTTPException(
+            status_code=400,
+            detail="No valid sales records remain after processing."
+        )
 
-    dataset_folder = UPLOAD_DIR / user.business_id / dataset_id
-    dataset_folder.mkdir(parents=True, exist_ok=True)
+    if processed["sales"].isna().any():
+        raise HTTPException(
+            status_code=400,
+            detail="Processed sales contain missing target values."
+        )
 
-    processed_path = dataset_folder / "processed_sales.csv"
-    combined.to_csv(processed_path, index=False)
+    os.makedirs(UPLOAD_DIR, exist_ok=True)
 
-    processed_upload = Upload(
-        id=str(uuid.uuid4()),
-        business_id=user.business_id,
-        user_id=user.id,
-        file_name="Processed sales dataset",
-        country_code=batch.country_code,
-        city=batch.city or "Multiple",
-        original_path=str(processed_path),
-        mapped_path=str(processed_path),
-        status="ready",
-        rows_accepted=len(combined),
-        dataset_id=dataset_id,
-        file_role="sales_history"
+    processed_path = os.path.join(
+        UPLOAD_DIR,
+        f"{dataset_id}_processed_sales.csv"
     )
 
-    db.add(processed_upload)
+    processed.to_csv(
+        processed_path,
+        index=False
+    )
+
+    # Reuse the existing generated upload for this dataset.
+    generated = (
+        db.query(Upload)
+        .filter(
+            Upload.dataset_id == dataset_id,
+            Upload.business_id == user.business_id,
+            Upload.file_name == "Processed sales dataset"
+        )
+        .first()
+    )
+
+    if generated:
+        generated.original_path = processed_path
+        generated.mapped_path = processed_path
+        generated.status = "ready"
+        generated.rows_accepted = len(processed)
+        generated.file_role = "sales_history"
+        generated.detected_columns = json.dumps(
+            list(processed.columns)
+        )
+    else:
+        generated = Upload(
+            id=str(uuid.uuid4()),
+            business_id=user.business_id,
+            user_id=user.id,
+            file_name="Processed sales dataset",
+            country_code=batch.country_code,
+            city=batch.city,
+            original_path=processed_path,
+            mapped_path=processed_path,
+            status="ready",
+            rows_accepted=len(processed),
+            dataset_id=dataset_id,
+            file_role="sales_history",
+            detected_columns=json.dumps(
+                list(processed.columns)
+            )
+        )
+        db.add(generated)
 
     batch.status = "processed"
-    db.commit()
+
+    try:
+        db.commit()
+        db.refresh(generated)
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail="Could not save the processed dataset."
+        )
+
+    # Synchronize stock snapshots only after sales processing has succeeded.
+    # Inventory errors are reported as warnings and do not discard valid sales history.
+    inventory_sync = []
+    try:
+        if "current_stock" in processed.columns:
+            result = sync_inventory_snapshot(
+                db, user, processed, source_name="processed sales history"
+            )
+            inventory_sync.append({"source": "sales_history", **result})
+
+        for support_upload in uploads:
+            if support_upload.file_role not in {"inventory", "pricing"} or not support_upload.mapped_path:
+                continue
+            try:
+                if support_upload.file_role == "inventory":
+                    normalized, warning = normalize_inventory_upload(support_upload.mapped_path)
+                    if warning:
+                        inventory_sync.append({"source": support_upload.file_name, "synced": 0, "message": warning})
+                        continue
+                    result = sync_inventory_snapshot(
+                        db, user, normalized, source_name=support_upload.file_name
+                    )
+                else:
+                    normalized, warning = normalize_pricing_upload(support_upload.mapped_path)
+                    if warning:
+                        inventory_sync.append({"source": support_upload.file_name, "updated": 0, "message": warning})
+                        continue
+                    result = sync_pricing_snapshot(
+                        db, user, normalized, source_name=support_upload.file_name
+                    )
+                inventory_sync.append({"source": support_upload.file_name, **result})
+            except Exception as inventory_error:
+                inventory_sync.append({
+                    "source": support_upload.file_name,
+                    "synced": 0,
+                    "message": str(inventory_error)
+                })
+        db.commit()
+    except Exception as inventory_error:
+        db.rollback()
+        inventory_sync.append({
+            "source": "inventory_sync",
+            "synced": 0,
+            "message": str(inventory_error)
+        })
 
     return {
-        "dataset_id": dataset_id,
         "status": "processed",
-        "processed_upload_id": processed_upload.id,
-        "source_files": len(uploads),
-        "rows_accepted": len(combined),
-        "stores": int(combined["store_nbr"].nunique()),
-        "products": int(combined["family"].nunique()),
-        "date_min": str(combined["date"].min()),
-        "date_max": str(combined["date"].max()),
-        "message": "Sales history processed successfully."
+        "dataset_id": dataset_id,
+        "processed_upload_id": generated.id,
+        "sales_measure": next(iter(measures)),
+        "source_files": len(sales_uploads),
+        "rows_before_aggregation": len(combined),
+        "rows_after_aggregation": len(processed),
+        "date_range": {
+            "start": processed["date"].min().strftime("%Y-%m-%d"),
+            "end": processed["date"].max().strftime("%Y-%m-%d")
+        },
+        "inventory_sync": inventory_sync,
+        "message": (
+            "Sales files were combined and validated successfully. "
+            "The forecasting model can now use this processed dataset."
+        )
     }
+
 
 # --------------------------------------------------
 # UPLOAD HISTORY
@@ -1915,6 +2789,54 @@ def business_dashboard(
 # BUSINESS-SPECIFIC ML FORECAST
 # --------------------------------------------------
 
+
+@router.get("/business/filters")
+def business_filters(
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db)
+):
+    """Return store/product/date filters from the authenticated business upload."""
+    upload = ready_upload(db, user)
+    if not upload:
+        # The Upload page is available before a dataset exists. Return only
+        # manually entered inventory filters, if any; never sample data.
+        inventory = db.query(Inventory).filter(
+            Inventory.business_id == user.business_id
+        ).order_by(Inventory.store_nbr, Inventory.family).all()
+        store_ids = sorted({item.store_nbr for item in inventory})
+        return {
+            "source": "business_inventory" if inventory else "no_business_data",
+            "upload_id": None,
+            "stores": [
+                {"store_nbr": number, "city": "", "state": "", "type": "", "cluster": None}
+                for number in store_ids
+            ],
+            "families": sorted({item.family for item in inventory}),
+            "date_min": None,
+            "date_max": None
+        }
+
+    data = read_business_data(upload)
+    data["date"] = pd.to_datetime(data["date"], errors="coerce")
+    stores = []
+    for store_nbr in sorted(pd.to_numeric(data["store_nbr"], errors="coerce").dropna().astype(int).unique()):
+        stores.append({
+            "store_nbr": int(store_nbr),
+            "city": upload.city or "",
+            "state": "",
+            "type": "",
+            "cluster": None
+        })
+    return {
+        "source": "business_upload",
+        "upload_id": upload.id,
+        "stores": stores,
+        "families": sorted(data["family"].dropna().astype(str).str.strip().unique().tolist()),
+        "date_min": data["date"].min().strftime("%Y-%m-%d") if data["date"].notna().any() else None,
+        "date_max": data["date"].max().strftime("%Y-%m-%d") if data["date"].notna().any() else None
+    }
+
+
 @router.get("/business/forecast")
 def business_forecast(
     horizon: int = 7,
@@ -1923,6 +2845,8 @@ def business_forecast(
 ):
     upload = ready_upload(db, user)
     df = read_business_data(upload)
+
+    support_data = read_supporting_files(db, upload, user)
 
     try:
         result = forecast_business(df, horizon)
@@ -1933,6 +2857,14 @@ def business_forecast(
     except Exception as error:
         print("Business ML forecast error:", repr(error))
         fail(500, "The ML forecasting process failed.")
+
+    result["supporting_files"] = {
+        role: {
+            "loaded": data is not None,
+            "rows": len(data) if data is not None else 0,
+        }
+        for role, data in support_data.items()
+    }
 
     result["source"] = "business_upload"
     result["upload_id"] = upload.id
@@ -1945,11 +2877,14 @@ def business_forecast(
 # --------------------------------------------------
 
 class InventoryBody(BaseModel):
-    store_nbr: int
-    family: str
-    current_stock: float
-    unit_cost: float = 0
-    selling_price: float = 0
+    store_nbr: int = Field(ge=1)
+    family: str = Field(min_length=1, max_length=150)
+    current_stock: float = Field(ge=0)
+    unit_cost: float | None = Field(default=None, ge=0)
+    selling_price: float | None = Field(default=None, ge=0)
+    lead_time_days: int | None = Field(default=None, ge=1, le=365)
+    pack_size: float | None = Field(default=None, gt=0)
+    supplier_name: str | None = Field(default=None, max_length=150)
 
 
 @router.post("/business/inventory")
@@ -1968,9 +2903,28 @@ def save_inventory(
     ).first()
 
     if item:
+        previous_stock = float(item.current_stock or 0)
         item.current_stock = body.current_stock
-        item.unit_cost = body.unit_cost
-        item.selling_price = body.selling_price
+        stock_delta = float(body.current_stock) - previous_stock
+        if abs(stock_delta) > 1e-9:
+            db.add(StockMovement(
+                id=str(uuid.uuid4()),
+                business_id=user.business_id,
+                inventory_id=item.id,
+                movement_type="stock_in" if stock_delta > 0 else "stock_out",
+                quantity=abs(stock_delta),
+                note="Stock quantity changed through manual inventory update."
+            ))
+        if body.unit_cost is not None:
+            item.unit_cost = body.unit_cost
+        if body.selling_price is not None:
+            item.selling_price = body.selling_price
+        if body.lead_time_days is not None:
+            item.lead_time_days = body.lead_time_days
+        if body.pack_size is not None:
+            item.pack_size = body.pack_size
+        if body.supplier_name is not None:
+            item.supplier_name = body.supplier_name.strip() or None
         item.updated_at = datetime.utcnow()
 
     else:
@@ -1980,11 +2934,23 @@ def save_inventory(
             store_nbr=body.store_nbr,
             family=body.family,
             current_stock=body.current_stock,
-            unit_cost=body.unit_cost,
-            selling_price=body.selling_price
+            unit_cost=body.unit_cost or 0,
+            selling_price=body.selling_price or 0,
+            lead_time_days=body.lead_time_days,
+            pack_size=body.pack_size,
+            supplier_name=body.supplier_name.strip() if body.supplier_name else None
         )
 
         db.add(item)
+        if body.current_stock > 0:
+            db.add(StockMovement(
+                id=str(uuid.uuid4()),
+                business_id=user.business_id,
+                inventory_id=item.id,
+                movement_type="stock_in",
+                quantity=body.current_stock,
+                note="Initial stock entered through manual inventory setup."
+            ))
 
     db.commit()
 
@@ -2011,7 +2977,11 @@ def list_inventory(
             "family": item.family,
             "current_stock": item.current_stock,
             "unit_cost": item.unit_cost,
-            "selling_price": item.selling_price
+            "selling_price": item.selling_price,
+            "lead_time_days": item.lead_time_days,
+            "pack_size": item.pack_size,
+            "supplier_name": item.supplier_name,
+            "updated_at": item.updated_at.isoformat() if item.updated_at else None
         }
         for item in items
     ]

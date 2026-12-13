@@ -373,38 +373,90 @@ export async function inspectCsv(file) {
   }
 }
 
+/**
+ * Validates the date filters used by FilterBar.
+ *
+ * Dates are expected in YYYY-MM-DD format.
+ * Empty dates are allowed because filters are optional.
+ * Returns an error message or null.
+ */
+export function validateDateRange(
+  dateFrom,
+  dateTo,
+  dateMin,
+  dateMax
+) {
+  const from = String(dateFrom || '').trim();
+  const to = String(dateTo || '').trim();
+  const min = String(dateMin || '').trim();
+  const max = String(dateMax || '').trim();
+
+  const isValidDate = (value) => {
+    if (!value) return true;
+
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+      return false;
+    }
+
+    const parsed = new Date(`${value}T00:00:00`);
+
+    return (
+      !Number.isNaN(parsed.getTime()) &&
+      parsed.toISOString().slice(0, 10) === value
+    );
+  };
+
+  if (!isValidDate(from) || !isValidDate(to)) {
+    return 'Please enter valid dates.';
+  }
+
+  if (from && to && from > to) {
+    return 'The start date cannot be later than the end date.';
+  }
+
+  if (from && min && from < min) {
+    return `The start date cannot be earlier than ${min}.`;
+  }
+
+  if (from && max && from > max) {
+    return `The start date cannot be later than ${max}.`;
+  }
+
+  if (to && min && to < min) {
+    return `The end date cannot be earlier than ${min}.`;
+  }
+
+  if (to && max && to > max) {
+    return `The end date cannot be later than ${max}.`;
+  }
+
+  return null;
+}
+
 export function validateMapping(mapping) {
   const errors = {};
 
+  // Only date, product and sales are universally required.
   for (const field of REQUIRED_UPLOAD_FIELDS) {
     if (!mapping[field]) {
-      errors[field] = 'Please choose the column that holds this information.';
+      errors[field] =
+        'Please choose the column that holds this information.';
     }
   }
 
+  // A source column cannot be assigned to two different fields.
   const seen = {};
 
   for (const [field, col] of Object.entries(mapping)) {
     if (!col) continue;
 
     if (seen[col]) {
-      errors[field] = `The column "${col}" is already used for another field.`;
+      errors[field] =
+        `The column "${col}" is already used for another field.`;
     }
 
     seen[col] = field;
   }
 
   return errors;
-}
-
-export function validateDateRange(from, to, min, max) {
-  if (from && to && from > to) {
-    return 'The start date cannot be after the end date.';
-  }
-
-  if ((from && min && from < min) || (to && max && to > max)) {
-    return 'Dates must be inside the range of your data.';
-  }
-
-  return null;
 }

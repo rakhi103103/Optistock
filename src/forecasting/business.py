@@ -1,4 +1,4 @@
-
+from time import perf_counter
 import numpy as np
 import pandas as pd
 
@@ -10,7 +10,8 @@ from src.forecasting.model import fit_model, predict
 from src.forecasting.metrics import mae, wape
 
 
-MODEL_HORIZON = 16
+MODEL_HORIZON = 16  # Keep the 16-day chronological evaluation window.
+MAX_FORECAST_HORIZON = 28
 MIN_HISTORY_DAYS = 60
 
 
@@ -140,21 +141,18 @@ def build_business_features(data, horizon):
     return known, future_features, last_date
 
 
+
 def forecast_business(df, horizon=7):
-    """
-    Train the existing HistGradientBoostingRegressor
-    on one business's uploaded sales data.
+    total_start = perf_counter()
 
-    Evaluate using a chronological holdout and then
-    retrain on all available business history.
-    """
-
-    if horizon < 1 or horizon > MODEL_HORIZON:
+    if horizon < 1 or horizon > MAX_FORECAST_HORIZON:
         raise ValueError(
-            f"Forecast horizon must be between 1 and {MODEL_HORIZON} days."
+            f"Forecast horizon must be between 1 and {MAX_FORECAST_HORIZON} days."
         )
 
+    start = perf_counter()
     data = prepare_business_data(df)
+    prepare_time = perf_counter() - start
 
     unique_days = data["date"].nunique()
 
@@ -164,14 +162,15 @@ def forecast_business(df, horizon=7):
             f"are required. This upload has {unique_days}."
         )
 
+    start = perf_counter()
     known, future_features, last_date = build_business_features(
         data, horizon
     )
+    feature_time = perf_counter() - start
 
-    # Reserve the final 16 historical days for evaluation.
     test_start = last_date - pd.Timedelta(days=MODEL_HORIZON - 1)
 
-    train = known[known["date"] < test_start].copy()
+    train = known[known["date"] < test_start]
     test = known[known["date"] >= test_start].copy()
 
     if train.empty or test.empty:
@@ -179,9 +178,13 @@ def forecast_business(df, horizon=7):
             "Not enough historical data for chronological evaluation."
         )
 
-    # Evaluate the existing ML model on unseen later dates.
+    start = perf_counter()
     evaluation_model = fit_model(train)
+    evaluation_training_time = perf_counter() - start
+
+    start = perf_counter()
     test["predicted_sales"] = predict(evaluation_model, test)
+    evaluation_prediction_time = perf_counter() - start
 
     evaluation_mae = float(
         mae(test["sales"], test["predicted_sales"])
@@ -193,13 +196,15 @@ def forecast_business(df, horizon=7):
         else None
     )
 
-    # Retrain using all historical data before forecasting.
+    start = perf_counter()
     final_model = fit_model(known)
+    final_training_time = perf_counter() - start
 
+    start = perf_counter()
     future_features["predicted_sales"] = predict(
-        final_model,
-        future_features
+        final_model, future_features
     )
+    future_prediction_time = perf_counter() - start
 
     future_features["predicted_sales"] = (
         future_features["predicted_sales"].clip(lower=0)
@@ -212,12 +217,38 @@ def forecast_business(df, horizon=7):
         .sort_values(["date", "store_nbr", "family"])
     )
 
+    start = perf_counter()
+    forecast_records = [
+        {
+            "date": row.date.strftime("%Y-%m-%d"),
+            "store_nbr": int(row.store_nbr),
+            "family": str(row.family),
+            "predicted_sales": round(float(row.predicted_sales), 2)
+        }
+        for row in forecast.itertuples(index=False)
+    ]
+    response_time = perf_counter() - start
+
+    total_time = perf_counter() - total_start
+
+    print("\n========== OPTISTOCK PERFORMANCE ==========")
+    print(f"Data preparation:       {prepare_time:.2f} seconds")
+    print(f"Feature engineering:    {feature_time:.2f} seconds")
+    print(f"Evaluation training:    {evaluation_training_time:.2f} seconds")
+    print(f"Evaluation prediction:  {evaluation_prediction_time:.2f} seconds")
+    print(f"Final model training:   {final_training_time:.2f} seconds")
+    print(f"Future prediction:      {future_prediction_time:.2f} seconds")
+    print(f"Response preparation:   {response_time:.2f} seconds")
+    print(f"TOTAL:                  {total_time:.2f} seconds")
+    print("===========================================\n")
+
     return {
         "model": "HistGradientBoostingRegressor",
         "model_type": "trained_machine_learning",
         "training_rows": int(len(train)),
         "evaluation_rows": int(len(test)),
         "history_days": int(unique_days),
+        "processing_seconds": round(total_time, 2),
         "evaluation": {
             "mae": round(evaluation_mae, 4),
             "wape": (
@@ -232,15 +263,6 @@ def forecast_business(df, horizon=7):
             "Future promotions are assumed to be zero.",
             "National holiday information is unavailable unless supplied separately."
         ],
-        "forecast": [
-            {
-                "date": row.date.strftime("%Y-%m-%d"),
-                "store_nbr": int(row.store_nbr),
-                "family": str(row.family),
-                "predicted_sales": round(
-                    float(row.predicted_sales), 2
-                )
-            }
-            for row in forecast.itertuples(index=False)
-        ]
+        "forecast": forecast_records
     }
+

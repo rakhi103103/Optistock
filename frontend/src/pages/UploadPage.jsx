@@ -8,52 +8,92 @@ import Icon from '../components/Icon.jsx';
 import * as api from '../api/endpoints.js';
 import { useAppData } from '../context/AppDataContext.jsx';
 import { useToast } from '../context/ToastContext.jsx';
-import { errorMessage, fieldErrors, ApiError } from '../api/client.js';
+import {
+  errorMessage,
+  fieldErrors,
+  ApiError,
+} from '../api/client.js';
 import { MAX_UPLOAD_MB } from '../config.js';
 import {
   validateUploadFile,
   inspectCsv,
-  validateMapping,
 } from '../utils/validation.js';
-import {
-  REQUIRED_UPLOAD_FIELDS,
-  OPTIONAL_UPLOAD_FIELDS,
-  UPLOAD_FIELD_LABELS,
-} from '../utils/constants.js';
 import {
   formatBytes,
   formatDate,
   formatNumber,
 } from '../utils/format.js';
 
-const ALL_FIELDS = [
-  ...REQUIRED_UPLOAD_FIELDS,
-  ...OPTIONAL_UPLOAD_FIELDS,
-];
-
 const ALIASES = {
-  date: ['date', 'sale_date', 'transaction_date', 'order_date'],
-  store_nbr: ['store_nbr', 'store', 'store_id', 'shop_id', 'branch_id'],
+  date: [
+    'date', 'sale_date', 'sales_date', 'transaction_date',
+    'order_date', 'invoice_date', 'timestamp', 'created_at',
+  ],
+  store_nbr: [
+    'store_nbr',
+    'store',
+    'store_id',
+    'shop_id',
+    'branch_id', 'branch', 'location_id', 'outlet_id',
+  ],
   family: [
-    'family', 'product', 'product_name', 'item',
-    'item_name', 'category', 'sku',
+    'family',
+    'product',
+    'product_name',
+    'item',
+    'item_name',
+    'category',
+    'sku', 'product_id', 'product_description', 'item_id',
+    'stock_code', 'description',
   ],
   sales: [
-    'sales', 'quantity', 'qty', 'units_sold',
-    'quantity_sold', 'sales_quantity',
+    'sales',
+    'quantity',
+    'qty',
+    'units_sold',
+    'quantity_sold',
+    'sales_quantity', 'sold_quantity', 'number_of_units',
+    'revenue', 'sales_amount', 'sales_value', 'total_sales',
   ],
-  onpromotion: ['onpromotion', 'promotion', 'discount'],
+  onpromotion: [
+    'onpromotion',
+    'promotion',
+    'discount', 'discount_percentage', 'promotion_flag',
+    'is_promoted', 'on_promotion',
+  ],
   current_price: [
-    'current_price', 'selling_price', 'price', 'unit_price',
+    'current_price',
+    'selling_price',
+    'price',
+    'unit_price', 'retail_price', 'sale_price',
   ],
-  unit_cost: ['unit_cost', 'purchase_price', 'cost', 'cost_price'],
+  unit_cost: [
+    'unit_cost',
+    'purchase_price',
+    'cost',
+    'cost_price', 'buying_price', 'unit_purchase_cost',
+  ],
   current_stock: [
-    'current_stock', 'stock', 'stock_quantity',
-    'inventory', 'available_stock',
+    'current_stock',
+    'stock',
+    'stock_quantity',
+    'inventory',
+    'available_stock', 'closing_stock', 'on_hand',
+    'quantity_on_hand',
   ],
-  lead_time_days: ['lead_time_days', 'lead_time'],
-  pack_size: ['pack_size', 'package_size'],
-  supplier_name: ['supplier_name', 'supplier', 'vendor'],
+  lead_time_days: [
+    'lead_time_days',
+    'lead_time', 'delivery_days', 'supplier_lead_time',
+  ],
+  pack_size: [
+    'pack_size',
+    'package_size', 'units_per_pack', 'items_per_pack',
+  ],
+  supplier_name: [
+    'supplier_name',
+    'supplier',
+    'vendor', 'vendor_name',
+  ],
 };
 
 const ROLE_LABELS = {
@@ -67,20 +107,40 @@ const ROLE_LABELS = {
   unknown: 'Needs review',
 };
 
+const FIELD_LABELS = {
+  date: 'Date', store_nbr: 'Store / branch', family: 'Product / item',
+  sales: 'Sales / quantity / revenue', onpromotion: 'Promotion / discount',
+  current_price: 'Selling price', unit_cost: 'Unit cost',
+  current_stock: 'Current stock', lead_time_days: 'Lead time',
+  pack_size: 'Pack size', supplier_name: 'Supplier',
+};
+
+function matchingColumn(detected, aliases) {
+  const normalized = (value) => String(value).trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+  const wanted = new Set(aliases.map(normalized));
+  return detected.find((column) => wanted.has(normalized(column))) || null;
+}
+
+function availableFields(detected) {
+  return Object.keys(ALIASES).filter((field) =>
+    matchingColumn(detected, ALIASES[field])
+  );
+}
+
 function makeInitialMapping(detected) {
   const next = {};
-
-  for (const field of ALL_FIELDS) {
-    const aliases = ALIASES[field] || [];
-
-    const match = detected.find((column) =>
-      aliases.includes(String(column).trim().toLowerCase())
-    );
-
-    next[field] = match || null;
+  for (const field of availableFields(detected)) {
+    next[field] = matchingColumn(detected, ALIASES[field]);
   }
-
   return next;
+}
+
+function validateDynamicMapping(mapping) {
+  const errors = {};
+  if (!mapping.date) errors.date = 'A date column is required for forecasting.';
+  if (!mapping.family) errors.family = 'A product or item identifier is required.';
+  if (!mapping.sales) errors.sales = 'A sales, quantity, or revenue column is required.';
+  return errors;
 }
 
 export default function UploadPage() {
@@ -112,6 +172,10 @@ export default function UploadPage() {
   const [mappingErrors, setMappingErrors] = useState({});
   const [mappingStatus, setMappingStatus] = useState(null);
 
+  const [salesMeasure, setSalesMeasure] = useState('');
+  const [singleLocationConfirmed, setSingleLocationConfirmed] =
+    useState(false);
+
   const [confirming, setConfirming] = useState(false);
   const [lateConfirmed, setLateConfirmed] = useState(false);
 
@@ -123,18 +187,24 @@ export default function UploadPage() {
   const [datasetBusy, setDatasetBusy] = useState(false);
 
   const cities =
-    markets.find((m) => m.country_code === country)?.cities || [];
+    markets.find((item) => item.country_code === country)?.cities || [];
 
   const uploading = progress !== null;
   const currentFile = files[0]?.file || null;
 
-  // Multiple selected files and folder selections use the dataset API.
   const useFolderWorkflow =
     selectionMode === 'folder' || files.length > 1;
+
+  // ------------------------------------------------
+  // RESET WORKFLOW
+  // ------------------------------------------------
 
   const resetWorkflow = () => {
     setFiles([]);
     setSelectionMode('files');
+
+    setSalesMeasure('');
+    setSingleLocationConfirmed(false);
 
     setColumns([]);
     setFileError(null);
@@ -154,6 +224,10 @@ export default function UploadPage() {
     setDatasetReady(false);
     setDatasetBusy(false);
   };
+
+  // ------------------------------------------------
+  // FILE SELECTION
+  // ------------------------------------------------
 
   const prepareFiles = async (fileList, mode = 'files') => {
     resetWorkflow();
@@ -221,6 +295,10 @@ export default function UploadPage() {
     }
   };
 
+  // ------------------------------------------------
+  // MARKET VALIDATION
+  // ------------------------------------------------
+
   const validateMarket = () => {
     const errors = {};
 
@@ -229,7 +307,8 @@ export default function UploadPage() {
     }
 
     if (city && !cities.includes(city)) {
-      errors.city = 'Please choose a city in the selected country.';
+      errors.city =
+        'Please choose a city in the selected country.';
     }
 
     setMarketErrors(errors);
@@ -238,7 +317,7 @@ export default function UploadPage() {
   };
 
   // ------------------------------------------------
-  // SINGLE-FILE WORKFLOW
+  // SINGLE-FILE UPLOAD
   // ------------------------------------------------
 
   const uploadSingleFile = async () => {
@@ -254,8 +333,15 @@ export default function UploadPage() {
     setMapping({});
     setMappingErrors({});
     setMappingStatus(null);
+
+    setSalesMeasure('');
+    setSingleLocationConfirmed(false);
+
     setUploadError(null);
     setLateConfirmed(false);
+    setDatasetReady(false);
+    setDatasetResult(null);
+
     setProgress(0);
 
     try {
@@ -269,8 +355,18 @@ export default function UploadPage() {
       );
 
       if (!res?.upload_id) {
-        throw new Error('The server did not return an upload ID.');
+        throw new Error(
+          'The server did not return an upload ID.'
+        );
       }
+
+      if (!res?.dataset_id) {
+        throw new Error(
+          'Upload response did not include a dataset ID.'
+        );
+      }
+
+      setDatasetId(res.dataset_id);
 
       const detected = Array.isArray(res.columns_detected)
         ? res.columns_detected
@@ -305,8 +401,12 @@ export default function UploadPage() {
     }
   };
 
+  // ------------------------------------------------
+  // SINGLE-FILE MAPPING AND PROCESSING
+  // ------------------------------------------------
+
   const confirmSingleFileMapping = async () => {
-    const errors = validateMapping(mapping);
+    const errors = validateDynamicMapping(mapping);
 
     setMappingErrors(errors);
 
@@ -318,12 +418,40 @@ export default function UploadPage() {
       return;
     }
 
+    if (!salesMeasure) {
+      toast.error(
+        'Please specify whether sales means units or revenue.'
+      );
+      return;
+    }
+
+    if (
+      !mapping.store_nbr &&
+      !singleLocationConfirmed
+    ) {
+      toast.error(
+        'Please confirm that your business has only one location.'
+      );
+      return;
+    }
+
+    if (!datasetId) {
+      toast.error(
+        'Dataset ID is missing. Please upload the file again.'
+      );
+      return;
+    }
+
     setConfirming(true);
+    setDatasetReady(false);
+    setDatasetResult(null);
 
     try {
       const result = await api.confirmMapping({
         upload_id: report.upload_id,
         mapping,
+        sales_measure: salesMeasure,
+        single_location_confirmed: singleLocationConfirmed,
       });
 
       setMappingStatus(result?.status || null);
@@ -338,18 +466,33 @@ export default function UploadPage() {
         }
 
         setMappingErrors(fieldErrorMap);
+
+        toast.error('Some columns need correction.');
         return;
       }
 
       if (result?.status !== 'ready') {
-        toast.error('The server has not marked this file as ready.');
+        toast.error(
+          'The server has not marked this file as ready.'
+        );
         return;
       }
 
+      const processed = await api.processDataset(datasetId);
+
+      if (processed?.status !== 'processed') {
+        throw new Error(
+          processed?.message ||
+          'Dataset processing could not be completed.'
+        );
+      }
+
+      setDatasetResult(processed);
+      setDatasetReady(true);
       setSelectedCity(city);
 
       toast.success(
-        'Column mapping confirmed. Your data is ready.'
+        'Mapping confirmed and dataset processing completed!'
       );
     } catch (error) {
       setMappingErrors(fieldErrors(error));
@@ -363,101 +506,108 @@ export default function UploadPage() {
   // FOLDER / MULTI-FILE WORKFLOW
   // ------------------------------------------------
 
-  
-const uploadAndProcessDataset = async () => {
-  setDatasetBusy(true);
-  setUploadError(null);
-  setDatasetReady(false);
-  setDatasetResult(null);
-  setDatasetFiles([]);
+  const uploadAndProcessDataset = async () => {
+    setDatasetBusy(true);
+    setUploadError(null);
+    setDatasetReady(false);
+    setDatasetResult(null);
+    setDatasetFiles([]);
 
-  let currentStep = 'Starting folder upload';
+    let currentStep = 'Starting folder upload';
 
-  try {
-    console.log('STEP 1: Uploading folder');
+    try {
+      const uploaded = await api.uploadFolder({
+        files: files.map((item) => item.file),
+        country_code: country,
+        city,
+      });
 
-    const uploaded = await api.uploadFolder({
-      files: files.map((item) => item.file),
-      country_code: country,
-      city,
-    });
+      if (!uploaded?.dataset_id) {
+        throw new Error('No dataset ID returned.');
+      }
 
-    console.log('STEP 1 SUCCESS:', uploaded);
+      const id = uploaded.dataset_id;
+      setDatasetId(id);
 
-    if (!uploaded?.dataset_id) {
-      throw new Error('No dataset ID returned.');
+      currentStep = 'Reviewing uploaded dataset';
+
+      const reviewed = await api.reviewDataset(id);
+
+      if (
+        !Array.isArray(reviewed?.files) ||
+        !reviewed.files.length
+      ) {
+        throw new Error('No uploaded files found.');
+      }
+
+      setDatasetFiles(reviewed.files);
+
+      currentStep = 'Mapping dataset files';
+
+      const mapped = await api.mapDatasetFiles(id);
+
+      const mappingResults = Array.isArray(mapped?.files)
+        ? mapped.files
+        : [];
+
+      const mergedFiles = reviewed.files.map((file) => ({
+        ...file,
+        ...(mappingResults.find(
+          (item) => item.file_name === file.file_name
+        ) || {}),
+      }));
+
+      setDatasetFiles(mergedFiles);
+
+      const hasUsableSales = !!mapped?.sales_history_found;
+      const hasUsableInventoryOrPricing = mappingResults.some((file) =>
+        ['inventory', 'pricing'].includes(file.file_role) && file.status === 'ready'
+      );
+
+      if (!hasUsableSales && !hasUsableInventoryOrPricing) {
+        throw new Error(
+          'OptiStock could not identify usable sales, inventory, or pricing data in this folder. Check the detected columns for each file.'
+        );
+      }
+
+      // Unrelated or unsupported files do not prevent valid files from being processed.
+      currentStep = hasUsableSales
+        ? 'Processing sales and supporting data'
+        : 'Processing inventory and pricing data';
+
+      const processed = await api.processDataset(id);
+
+      if (processed?.status !== 'processed') {
+        throw new Error(
+          processed?.message || 'Processing failed.'
+        );
+      }
+
+      setDatasetResult(processed);
+      setDatasetReady(true);
+      setSelectedCity(city);
+
+      toast.success(processed?.rows_after_aggregation ? 'Dataset processed successfully.' : 'Inventory/pricing data processed successfully.');
+    } catch (error) {
+      console.error('FAILED AT:', currentStep);
+      console.error('ERROR DETAILS:', error);
+
+      setUploadError(
+        new Error(
+          `${currentStep}: ${errorMessage(error)}`
+        )
+      );
+
+      toast.error(
+        `${currentStep}: ${errorMessage(error)}`
+      );
+    } finally {
+      setDatasetBusy(false);
     }
-
-    const id = uploaded.dataset_id;
-    setDatasetId(id);
-
-    currentStep = 'Reviewing uploaded dataset';
-    console.log('STEP 2:', currentStep);
-
-    const reviewed = await api.reviewDataset(id);
-    console.log('STEP 2 SUCCESS:', reviewed);
-
-    if (!Array.isArray(reviewed?.files) || !reviewed.files.length) {
-      throw new Error('No uploaded files found.');
-    }
-
-    setDatasetFiles(reviewed.files);
-
-    currentStep = 'Mapping dataset files';
-    console.log('STEP 3:', currentStep);
-
-    const mapped = await api.mapDatasetFiles(id);
-    console.log('STEP 3 SUCCESS:', mapped);
-
-    const mappingResults = Array.isArray(mapped?.files)
-      ? mapped.files
-      : [];
-
-    const mergedFiles = reviewed.files.map((file) => ({
-      ...file,
-      ...(mappingResults.find(
-        (item) => item.file_name === file.file_name
-      ) || {}),
-    }));
-
-    setDatasetFiles(mergedFiles);
-
-    if (!mapped?.sales_history_found) {
-      throw new Error('No valid sales-history file was identified.');
-    }
-
-    currentStep = 'Processing sales history';
-    console.log('STEP 4:', currentStep);
-
-    const processed = await api.processDataset(id);
-    console.log('STEP 4 SUCCESS:', processed);
-
-    if (processed?.status !== 'processed') {
-      throw new Error(processed?.message || 'Processing failed.');
-    }
-
-    setDatasetResult(processed);
-    setDatasetReady(true);
-    setSelectedCity(city);
-
-    toast.success('Dataset processed successfully.');
-  } catch (error) {
-    console.error('FAILED AT:', currentStep);
-    console.error('ERROR DETAILS:', error);
-
-    setUploadError(
-      new Error(`${currentStep}: ${errorMessage(error)}`)
-    );
-
-    toast.error(`${currentStep}: ${errorMessage(error)}`);
-  } finally {
-    setDatasetBusy(false);
-  }
-};
-
+  };
 
   // ------------------------------------------------
-  // START WORKFLOW
+  // START UPLOAD
   // ------------------------------------------------
 
   const startUpload = async () => {
@@ -465,7 +615,7 @@ const uploadAndProcessDataset = async () => {
       return;
     }
 
-    if (!files.length || uploading || datasetBusy) {
+    if (!files.length || uploading || confirming || datasetBusy) {
       return;
     }
 
@@ -483,6 +633,10 @@ const uploadAndProcessDataset = async () => {
     }
   };
 
+  // ------------------------------------------------
+  // UPDATE COLUMN MAPPING
+  // ------------------------------------------------
+
   const setMap = (field, column) => {
     setMapping((previous) => ({
       ...previous,
@@ -491,10 +645,16 @@ const uploadAndProcessDataset = async () => {
 
     setMappingErrors({});
     setMappingStatus(null);
+    setDatasetReady(false);
+    setDatasetResult(null);
+
+    if (field === 'store_nbr') {
+      setSingleLocationConfirmed(false);
+    }
   };
 
   // ------------------------------------------------
-  // SINGLE-FILE DISPLAY VALUES
+  // DISPLAY VALUES
   // ------------------------------------------------
 
   const late = Array.isArray(report?.late_opening_stores)
@@ -507,21 +667,24 @@ const uploadAndProcessDataset = async () => {
     ) || late.length > 0;
 
   const mappingValid =
-    report && Object.keys(validateMapping(mapping)).length === 0;
+    !!report &&
+    Object.keys(validateDynamicMapping(mapping)).length === 0;
 
   const canContinueSingle =
-    mappingValid &&
-    mappingStatus === 'ready' &&
+    datasetReady &&
     (!hasLateWarning || lateConfirmed);
 
   const usedColumns = new Set(
     Object.values(mapping).filter(Boolean)
   );
 
-  const canContinue =
-    useFolderWorkflow
-      ? datasetReady
-      : canContinueSingle;
+  const canContinue = useFolderWorkflow
+    ? datasetReady
+    : canContinueSingle;
+
+  // ------------------------------------------------
+  // PAGE UI
+  // ------------------------------------------------
 
   return (
     <>
@@ -529,6 +692,10 @@ const uploadAndProcessDataset = async () => {
         title="Upload and setup"
         description="Bring in your business data. We will identify the files and validate the information before forecasting."
       />
+
+      {/* --------------------------------------------
+          STEP 1: MARKET AND FILES
+      --------------------------------------------- */}
 
       <section className="card stack-16" aria-labelledby="step1">
         <h2 id="step1" className="section-title">
@@ -716,7 +883,7 @@ const uploadAndProcessDataset = async () => {
             aria-valuemin={0}
             aria-valuemax={100}
             aria-valuenow={progress ?? 0}
-            aria-label="Upload and processing progress"
+            aria-label="Upload progress"
           >
             <div
               className="progress-bar"
@@ -725,7 +892,7 @@ const uploadAndProcessDataset = async () => {
 
             <span className="small">
               {useFolderWorkflow
-                ? 'Uploading, identifying and processing your dataset...'
+                ? 'Uploading dataset...'
                 : `Uploading ${currentFile?.name || 'file'}...`}
             </span>
           </div>
@@ -763,7 +930,10 @@ const uploadAndProcessDataset = async () => {
       --------------------------------------------- */}
 
       {useFolderWorkflow && datasetFiles.length > 0 && (
-        <section className="card stack-16" aria-labelledby="dataset-review">
+        <section
+          className="card stack-16"
+          aria-labelledby="dataset-review"
+        >
           <h2 id="dataset-review" className="section-title">
             <span className="step-num small-num">2</span>
             Dataset file detection
@@ -786,7 +956,9 @@ const uploadAndProcessDataset = async () => {
                   <strong>{file.file_name}</strong>
 
                   <span className="small muted">
-                    {ROLE_LABELS[file.file_role] || file.file_role || 'Unknown'}
+                    {ROLE_LABELS[file.file_role] ||
+                      file.file_role ||
+                      'Unknown'}
                     {' · '}
                     {file.rows_accepted != null
                       ? `${formatNumber(file.rows_accepted)} accepted rows`
@@ -797,6 +969,9 @@ const uploadAndProcessDataset = async () => {
                     <span className="small muted">
                       {file.message}
                     </span>
+                  )}
+                  {Array.isArray(file.detected_columns) && file.detected_columns.length > 0 && (
+                    <span className="small muted">Columns found: {file.detected_columns.join(' · ')}</span>
                   )}
                 </div>
 
@@ -823,41 +998,26 @@ const uploadAndProcessDataset = async () => {
                 <>
                   <div className="kpi-grid">
                     <KpiCard
-                      label="Accepted rows"
-                      value={formatNumber(datasetResult.rows_accepted)}
+                      label="Rows before aggregation"
+                      value={formatNumber(
+                        datasetResult.rows_before_aggregation
+                      )}
                     />
 
                     <KpiCard
-                      label="Sales files"
-                      value={formatNumber(datasetResult.source_files)}
-                    />
-
-                    <KpiCard
-                      label="Stores"
-                      value={formatNumber(datasetResult.stores)}
-                    />
-
-                    <KpiCard
-                      label="Products"
-                      value={formatNumber(datasetResult.products)}
-                    />
-
-                    <KpiCard
-                      label="Date range"
-                      value={
-                        <span className="kpi-value-small">
-                          {formatDate(datasetResult.date_min)}
-                          {' – '}
-                          {formatDate(datasetResult.date_max)}
-                        </span>
-                      }
+                      label="Rows after aggregation"
+                      value={formatNumber(
+                        datasetResult.rows_after_aggregation
+                      )}
                     />
                   </div>
 
                   <div className="banner banner-success">
                     <Icon name="check" />
                     <span>
-                      <strong>Sales history processed successfully.</strong>
+                      <strong>
+                        Sales history processed successfully.
+                      </strong>
                       {' '}
                       {datasetResult.message}
                     </span>
@@ -880,12 +1040,15 @@ const uploadAndProcessDataset = async () => {
       )}
 
       {/* --------------------------------------------
-          SINGLE-FILE PREVIEW AND MAPPING
+          SINGLE-FILE PREVIEW
       --------------------------------------------- */}
 
       {!useFolderWorkflow && report && (
         <>
-          <section className="card stack-16" aria-labelledby="step2">
+          <section
+            className="card stack-16"
+            aria-labelledby="step2"
+          >
             <h2 id="step2" className="section-title">
               <span className="step-num small-num">2</span>
               What we found
@@ -980,7 +1143,9 @@ const uploadAndProcessDataset = async () => {
                     {late.map((store) => (
                       <tr key={store.store_nbr}>
                         <td>Store {store.store_nbr}</td>
-                        <td>{formatDate(store.first_sale_date)}</td>
+                        <td>
+                          {formatDate(store.first_sale_date)}
+                        </td>
                       </tr>
                     ))}
                   </tbody>
@@ -1003,7 +1168,14 @@ const uploadAndProcessDataset = async () => {
             )}
           </section>
 
-          <section className="card stack-16" aria-labelledby="step3">
+          {/* --------------------------------------------
+              SINGLE-FILE COLUMN MAPPING
+          --------------------------------------------- */}
+
+          <section
+            className="card stack-16"
+            aria-labelledby="step3"
+          >
             <h2 id="step3" className="section-title">
               <span className="step-num small-num">3</span>
               Match columns
@@ -1014,30 +1186,51 @@ const uploadAndProcessDataset = async () => {
               be used only once.
             </p>
 
-            <div className="mapping-grid">
-              {ALL_FIELDS.map((field) => {
-                const required =
-                  REQUIRED_UPLOAD_FIELDS.includes(field);
+            {/* Sales meaning */}
+            <div className="stack-8">
+              <label htmlFor="sales-measure">
+                What does your sales column represent?
+              </label>
 
+              <select
+                id="sales-measure"
+                className="input"
+                value={salesMeasure}
+                onChange={(event) => {
+                  setSalesMeasure(event.target.value);
+                  setMappingStatus(null);
+                  setDatasetReady(false);
+                  setDatasetResult(null);
+                }}
+              >
+                <option value="">Choose sales meaning</option>
+                <option value="units">
+                  Quantity / units sold
+                </option>
+                <option value="revenue">
+                  Revenue / sales amount
+                </option>
+              </select>
+
+              <p className="small muted">
+                Choose units if the column contains quantities sold.
+                Choose revenue if it contains monetary sales amounts.
+              </p>
+            </div>
+
+            <div className="mapping-grid">
+              {availableFields(columns).map((field) => {
+                const required = ['date', 'family', 'sales'].includes(field);
                 return (
                   <SelectField
                     key={field}
-                    label={`${UPLOAD_FIELD_LABELS[field]} (${field})`}
+                    label={FIELD_LABELS[field] || field}
                     value={mapping[field] || ''}
-                    onChange={(event) =>
-                      setMap(field, event.target.value)
-                    }
-                    placeholder={
-                      required
-                        ? 'Choose a column'
-                        : 'Not in my file (use default)'
-                    }
+                    onChange={(event) => setMap(field, event.target.value)}
+                    placeholder="Choose detected column"
                     options={columns.map((column) => ({
-                      value: column,
-                      label: column,
-                      disabled:
-                        usedColumns.has(column) &&
-                        mapping[field] !== column,
+                      value: column, label: column,
+                      disabled: usedColumns.has(column) && mapping[field] !== column,
                     }))}
                     error={mappingErrors[field]}
                     required={required}
@@ -1045,6 +1238,38 @@ const uploadAndProcessDataset = async () => {
                 );
               })}
             </div>
+
+            {/* Single-location confirmation */}
+            {!mapping.store_nbr && (
+              <div className="stack-8">
+                <label className="checkbox">
+                  <input
+                    type="checkbox"
+                    checked={singleLocationConfirmed}
+                    onChange={(event) => {
+                      setSingleLocationConfirmed(
+                        event.target.checked
+                      );
+                      setMappingStatus(null);
+                      setDatasetReady(false);
+                      setDatasetResult(null);
+                    }}
+                  />
+
+                  <span>
+                    My business has only one location, and this file
+                    contains sales for that location.
+                  </span>
+                </label>
+
+                {!singleLocationConfirmed && (
+                  <p className="small text-high">
+                    Please confirm this before continuing without
+                    a store or branch column.
+                  </p>
+                )}
+              </div>
+            )}
 
             <div className="row gap-12 wrap">
               <button
@@ -1071,7 +1296,10 @@ const uploadAndProcessDataset = async () => {
               )}
 
               {mappingStatus === 'needs_fix' && (
-                <span className="text-high row gap-4" role="alert">
+                <span
+                  className="text-high row gap-4"
+                  role="alert"
+                >
                   <Icon name="alert" /> Some fields need fixing
                 </span>
               )}
@@ -1081,17 +1309,53 @@ const uploadAndProcessDataset = async () => {
       )}
 
       {/* --------------------------------------------
-          CONTINUE
+          SINGLE-FILE PROCESSING RESULT
       --------------------------------------------- */}
 
-      {(datasetReady || mappingStatus === 'ready') && (
+      {!useFolderWorkflow && datasetReady && datasetResult && (
+        <section className="card stack-16">
+          <h2 className="section-title">
+            <span className="step-num small-num">4</span>
+            Dataset processing result
+          </h2>
+
+          <div className="kpi-grid">
+            <KpiCard
+              label="Rows before aggregation"
+              value={formatNumber(
+                datasetResult.rows_before_aggregation
+              )}
+            />
+
+            <KpiCard
+              label="Rows after aggregation"
+              value={formatNumber(
+                datasetResult.rows_after_aggregation
+              )}
+            />
+          </div>
+
+          <div className="banner banner-success">
+            <Icon name="check" />
+            <span>
+              <strong>
+                Sales history processed successfully.
+              </strong>
+              {' '}
+              {datasetResult.message}
+            </span>
+          </div>
+        </section>
+      )}
+
+      {/* --------------------------------------------
+          CONTINUE TO DASHBOARD
+      --------------------------------------------- */}
+
+      {datasetReady && (
         <div className="row space-between wrap gap-12">
           <p className="muted small">
-            {datasetReady
-              ? 'Your sales-history dataset has been processed.'
-              : hasLateWarning && !lateConfirmed
-              ? 'Confirm the late-opening stores to continue.'
-              : 'Your uploaded data is validated and ready.'}
+            Your sales-history dataset has been processed.
           </p>
 
           <button
