@@ -328,7 +328,7 @@ def read_business_data(upload):
         fail(404, "No validated business data found.")
 
     try:
-        return pd.read_csv(upload.mapped_path)
+        return pd.read_csv(upload.mapped_path, dtype={"family": "string"})
     except Exception:
         fail(500, "Could not read business data.")
 
@@ -406,7 +406,7 @@ def read_tabular_file(path):
     extension = Path(path).suffix.lower()
 
     if extension == ".csv":
-        df = pd.read_csv(path)
+        df = pd.read_csv(path, dtype={"family": "string"})
 
     elif extension == ".xlsx":
         df = pd.read_excel(path, engine="openpyxl")
@@ -418,7 +418,7 @@ def read_tabular_file(path):
         df = pd.read_json(path)
 
     elif extension == ".tsv":
-        df = pd.read_csv(path, sep="\t")
+        df = pd.read_csv(path, sep="\t", dtype={"family": "string"})
 
     else:
         raise ValueError(
@@ -882,6 +882,7 @@ def normalize_inventory_upload(path):
         return matches[0] if matches else None
 
     mapping = {
+        "date": source("date"),
         "store_nbr": source("store_nbr"),
         "family": source("family"),
         "current_stock": source("current_stock"),
@@ -2144,7 +2145,7 @@ def combine_uploads(
     for item in uploads:
         try:
             source = read_tabular_file(item.original_path)
-            mapped = pd.read_csv(item.mapped_path)
+            mapped = pd.read_csv(item.mapped_path, dtype={"family": "string"})
         except Exception:
             fail(400, f"Could not read {item.file_name}.")
 
@@ -2352,6 +2353,8 @@ def process_dataset(
             and upload.mapped_path
             and os.path.exists(upload.mapped_path)
         ]
+        # Create/update inventory records before applying prices to them.
+        support_uploads.sort(key=lambda item: 0 if item.file_role == "inventory" else 1)
         if not support_uploads:
             raise HTTPException(
                 status_code=400,
@@ -2413,7 +2416,7 @@ def process_dataset(
 
     for upload in sales_uploads:
         try:
-            df = pd.read_csv(upload.mapped_path)
+            df = pd.read_csv(upload.mapped_path, dtype={"family": "string"})
         except Exception as exc:
             raise HTTPException(
                 status_code=400,
@@ -2672,8 +2675,15 @@ def process_dataset(
             )
             inventory_sync.append({"source": "sales_history", **result})
 
-        for support_upload in uploads:
-            if support_upload.file_role not in {"inventory", "pricing"} or not support_upload.mapped_path:
+        supporting_uploads = [
+            item for item in uploads
+            if item.file_role in {"inventory", "pricing"}
+            and item.status == "ready"
+            and item.mapped_path
+        ]
+        supporting_uploads.sort(key=lambda item: 0 if item.file_role == "inventory" else 1)
+        for support_upload in supporting_uploads:
+            if not os.path.exists(support_upload.mapped_path):
                 continue
             try:
                 if support_upload.file_role == "inventory":

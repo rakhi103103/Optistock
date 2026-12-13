@@ -10,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from api.saas import router as saas_router
+from api.discovery_routes import router as discovery_router
 from src.forecasting.metrics import mae, wape
 from api.business_metrics import router as business_metrics_router
 
@@ -888,5 +889,6 @@ def dead_stock(
     }
 # Register authentication, business and upload routes
 app.include_router(saas_router)
+app.include_router(discovery_router)
 app.include_router(intelligence_router)
 app.include_router(business_metrics_router)

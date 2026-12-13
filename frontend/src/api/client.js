@@ -1,5 +1,5 @@
 
-// The one place where requests are made.
+// The one place where API requests are made.
 
 import {
   API_BASE_URL,
@@ -17,9 +17,7 @@ function readStoredToken() {
   }
 }
 
-// Restore the token immediately when this module loads.
 let accessToken = readStoredToken();
-
 let unauthorizedHandler = null;
 
 export function setAccessToken(token) {
@@ -32,7 +30,7 @@ export function setAccessToken(token) {
       localStorage.removeItem(TOKEN_STORAGE_KEY);
     }
   } catch {
-    // Keep the token in memory if browser storage is unavailable.
+    // Keep the token in memory if storage is unavailable.
   }
 }
 
@@ -47,9 +45,7 @@ const PUBLIC_PATHS = new Set([
   '/markets',
 ]);
 
-// Every endpoint currently implemented by FastAPI.
 const REAL_API_PATHS = new Set([
-  // Public and authentication
   '/health',
   '/markets',
   '/auth/register',
@@ -58,14 +54,13 @@ const REAL_API_PATHS = new Set([
   '/auth/me',
 
   // Uploads
-  // Uploads
-  // Uploads
   '/upload',
   '/upload/folder',
   '/upload/mapping',
   '/upload/combine',
   '/uploads',
-  // Legacy Favorita demo endpoints
+
+  // Legacy endpoints
   '/filters',
   '/forecast',
   '/performance',
@@ -73,7 +68,7 @@ const REAL_API_PATHS = new Set([
   '/inventory/analyze',
   '/inventory/dead-stock',
 
-  // Business-specific endpoints
+  // Business endpoints
   '/business/dashboard',
   '/business/metrics',
   '/business/forecast',
@@ -106,7 +101,7 @@ function isRealApiPath(path) {
   if (REAL_API_PATHS.has(path)) return true;
 
   return (
-    /^\/upload\/dataset\/[^/]+(?:\/mapping|\/process)?$/.test(path) ||
+    /^\/upload\/dataset\/[^/]+(?:\/(?:map|mapping|process|discover|confirm))?$/.test(path) ||
     /^\/reorder\/[^/]+\/decision$/.test(path) ||
     /^\/pricing\/[^/]+\/decision$/.test(path) ||
     /^\/alerts\/[^/]+\/read$/.test(path) ||
@@ -165,7 +160,9 @@ function buildUrl(path, query) {
 
   if (query) {
     for (const [key, value] of Object.entries(query)) {
-      if (value === undefined || value === null || value === '') continue;
+      if (value === undefined || value === null || value === '') {
+        continue;
+      }
 
       params.append(key, String(value));
     }
@@ -192,8 +189,13 @@ function authHeader(path) {
     : {};
 }
 
-
-async function fetchRequest({ method, path, query, body,timeoutMs = 15000 }) {
+async function fetchRequest({
+  method,
+  path,
+  query,
+  body,
+  timeoutMs = 15000
+}) {
   const headers = {
     Accept: 'application/json',
     ...authHeader(path),
@@ -204,7 +206,10 @@ async function fetchRequest({ method, path, query, body,timeoutMs = 15000 }) {
   }
 
   const controller = new AbortController();
- const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  const timeoutId = setTimeout(
+    () => controller.abort(),
+    timeoutMs
+  );
 
   try {
     const response = await fetch(buildUrl(path, query), {
@@ -214,11 +219,11 @@ async function fetchRequest({ method, path, query, body,timeoutMs = 15000 }) {
       signal: controller.signal,
     });
 
-    const text = await response.text().catch(() => '');
+    const responseText = await response.text().catch(() => '');
 
     return {
       status: response.status,
-      data: parseJson(text),
+      data: parseJson(responseText),
     };
   } catch (error) {
     console.error(
@@ -239,8 +244,12 @@ async function fetchRequest({ method, path, query, body,timeoutMs = 15000 }) {
   }
 }
 
-
-function xhrUpload({ method, path, formData, onUploadProgress }) {
+function xhrUpload({
+  method,
+  path,
+  formData,
+  onUploadProgress
+}) {
   return new Promise((resolve) => {
     const xhr = new XMLHttpRequest();
 
@@ -249,7 +258,10 @@ function xhrUpload({ method, path, formData, onUploadProgress }) {
     const auth = authHeader(path);
 
     if (auth.Authorization) {
-      xhr.setRequestHeader('Authorization', auth.Authorization);
+      xhr.setRequestHeader(
+        'Authorization',
+        auth.Authorization
+      );
     }
 
     xhr.setRequestHeader('Accept', 'application/json');
@@ -262,15 +274,21 @@ function xhrUpload({ method, path, formData, onUploadProgress }) {
       }
     };
 
-    xhr.onload = () => resolve({
-      status: xhr.status,
-      data: parseJson(xhr.responseText),
-    });
+    xhr.onload = () => {
+      resolve({
+        status: xhr.status,
+        data: parseJson(xhr.responseText),
+      });
+    };
 
-    xhr.onerror = () => resolve({
-      status: 0,
-      data: null
-    });
+    xhr.onerror = () => {
+      resolve({
+        status: 0,
+        data: {
+          message: 'Unable to upload files. Check your connection.',
+        },
+      });
+    };
 
     xhr.send(formData);
   });
@@ -301,7 +319,6 @@ export async function request(method, path, options = {}) {
       onUploadProgress,
       token: PUBLIC_PATHS.has(path) ? null : accessToken,
     });
-
   } else if (formData) {
     result = await xhrUpload({
       method,
@@ -309,14 +326,13 @@ export async function request(method, path, options = {}) {
       formData,
       onUploadProgress,
     });
-
   } else {
     result = await fetchRequest({
       method,
       path,
       query,
       body,
-      timeoutMs
+      timeoutMs,
     });
   }
 
@@ -405,4 +421,8 @@ export function fieldErrors(error) {
 
 export const isRetryable = (error) =>
   error instanceof ApiError &&
-  (error.status === 0 || error.status >= 500 || error.status === 429);
+  (
+    error.status === 0 ||
+    error.status >= 500 ||
+    error.status === 429
+  );
