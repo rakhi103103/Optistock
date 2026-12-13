@@ -10,3 +10,4 @@ pwdlib[argon2]
 PyJWT
 openpyxl
 xlrd
+email-validator

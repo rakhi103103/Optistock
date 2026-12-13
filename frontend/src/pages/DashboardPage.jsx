@@ -29,6 +29,13 @@ export default function DashboardPage() {
     { enabled: true }
   );
 
+  // Load alerts after business metrics refresh their current risk signals.
+  const alerts = useApi(
+    () => api.getAlerts({ page: 1, page_size: 5 }),
+    [metrics.data?.upload_id],
+    { enabled: !metrics.loading && !metrics.error }
+  );
+
   return (
     <>
       <PageHeader
@@ -48,6 +55,8 @@ export default function DashboardPage() {
             metrics={metrics.data}
             metricsLoading={metrics.loading}
             metricsError={metrics.error}
+            alerts={alerts.data?.items || []}
+            alertsLoading={alerts.loading}
             store_nbr={store_nbr}
             family={family}
           />
@@ -62,6 +71,8 @@ function DashboardBody({
   metrics,
   metricsLoading,
   metricsError,
+  alerts,
+  alertsLoading,
   store_nbr,
   family
 }) {
@@ -207,9 +218,7 @@ function DashboardBody({
           )}
 
           <p className="small muted">
-            Historical sales and forecasts use the Favorita sample
-            dataset. Business inventory KPIs use the authenticated
-            business upload.
+            Historical sales and forecasts use the authenticated business upload. Inventory, risk and pricing metrics are scoped to this business.
           </p>
 
         </section>
@@ -226,11 +235,24 @@ function DashboardBody({
               </Link>
             </div>
 
-            <EmptyState
-              icon="info"
-              title="Live alerts not connected yet"
-              text="Alerts will be available after alert generation is connected."
-            />
+            {alertsLoading ? (
+              <p className="small muted">Refreshing business alerts...</p>
+            ) : alerts.length ? (
+              <div className="stack-12">
+                {alerts.map((alert) => (
+                  <div className="stack-4" key={alert.alert_id}>
+                    <div className="row space-between wrap gap-8">
+                      <strong>{alert.title}</strong>
+                      <span className={`badge badge-${alert.severity === 'critical' ? 'high' : alert.severity === 'warning' ? 'medium' : 'low'}`}>{alert.severity || 'info'}</span>
+                    </div>
+                    <p className="small muted">{alert.message}</p>
+                    {alert.family && <span className="small muted">{alert.family}{alert.store_nbr != null ? ` · Store ${alert.store_nbr}` : ''}</span>}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <EmptyState icon="check" title="No active alerts" text="No current stock or dead-stock alerts are supported by the latest uploaded data." />
+            )}
 
           </section>
 

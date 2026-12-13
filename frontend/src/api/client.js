@@ -1,5 +1,5 @@
 
-// The one place where API requests are made.
+// The one place where requests are made.
 
 import {
   API_BASE_URL,
@@ -17,7 +17,9 @@ function readStoredToken() {
   }
 }
 
+// Restore the token immediately when this module loads.
 let accessToken = readStoredToken();
+
 let unauthorizedHandler = null;
 
 export function setAccessToken(token) {
@@ -30,7 +32,7 @@ export function setAccessToken(token) {
       localStorage.removeItem(TOKEN_STORAGE_KEY);
     }
   } catch {
-    // Keep the token in memory if storage is unavailable.
+    // Keep the token in memory if browser storage is unavailable.
   }
 }
 
@@ -45,7 +47,9 @@ const PUBLIC_PATHS = new Set([
   '/markets',
 ]);
 
+// Every endpoint currently implemented by FastAPI.
 const REAL_API_PATHS = new Set([
+  // Public and authentication
   '/health',
   '/markets',
   '/auth/register',
@@ -54,13 +58,14 @@ const REAL_API_PATHS = new Set([
   '/auth/me',
 
   // Uploads
+  // Uploads
+  // Uploads
   '/upload',
   '/upload/folder',
   '/upload/mapping',
   '/upload/combine',
   '/uploads',
-
-  // Legacy endpoints
+  // Legacy Favorita demo endpoints
   '/filters',
   '/forecast',
   '/performance',
@@ -68,9 +73,11 @@ const REAL_API_PATHS = new Set([
   '/inventory/analyze',
   '/inventory/dead-stock',
 
-  // Business endpoints
+  // Business-specific endpoints
   '/business/dashboard',
+  '/business/filters',
   '/business/metrics',
+  '/business/performance',
   '/business/forecast',
   '/business/inventory',
   '/business/stock-movement',
@@ -101,7 +108,7 @@ function isRealApiPath(path) {
   if (REAL_API_PATHS.has(path)) return true;
 
   return (
-    /^\/upload\/dataset\/[^/]+(?:\/(?:map|mapping|process|discover|confirm))?$/.test(path) ||
+    /^\/upload\/dataset\/[^/]+(?:\/discover|\/confirm|\/map|\/process)?$/.test(path) ||
     /^\/reorder\/[^/]+\/decision$/.test(path) ||
     /^\/pricing\/[^/]+\/decision$/.test(path) ||
     /^\/alerts\/[^/]+\/read$/.test(path) ||
@@ -160,9 +167,7 @@ function buildUrl(path, query) {
 
   if (query) {
     for (const [key, value] of Object.entries(query)) {
-      if (value === undefined || value === null || value === '') {
-        continue;
-      }
+      if (value === undefined || value === null || value === '') continue;
 
       params.append(key, String(value));
     }
@@ -189,13 +194,8 @@ function authHeader(path) {
     : {};
 }
 
-async function fetchRequest({
-  method,
-  path,
-  query,
-  body,
-  timeoutMs = 15000
-}) {
+
+async function fetchRequest({ method, path, query, body, timeoutMs = 30000 }) {
   const headers = {
     Accept: 'application/json',
     ...authHeader(path),
@@ -206,10 +206,7 @@ async function fetchRequest({
   }
 
   const controller = new AbortController();
-  const timeoutId = setTimeout(
-    () => controller.abort(),
-    timeoutMs
-  );
+  const timeoutId = timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null;
 
   try {
     const response = await fetch(buildUrl(path, query), {
@@ -219,11 +216,11 @@ async function fetchRequest({
       signal: controller.signal,
     });
 
-    const responseText = await response.text().catch(() => '');
+    const text = await response.text().catch(() => '');
 
     return {
       status: response.status,
-      data: parseJson(responseText),
+      data: parseJson(text),
     };
   } catch (error) {
     console.error(
@@ -235,21 +232,17 @@ async function fetchRequest({
       status: 0,
       data: {
         message: error.name === 'AbortError'
-          ? 'The server request timed out.'
+          ? `The ${method} ${path} request exceeded its ${Math.round(timeoutMs / 1000)}-second time limit. The server may still be processing it; check the backend terminal before retrying.`
           : error.message || 'Unable to connect to the server.',
       },
     };
   } finally {
-    clearTimeout(timeoutId);
+    if (timeoutId) clearTimeout(timeoutId);
   }
 }
 
-function xhrUpload({
-  method,
-  path,
-  formData,
-  onUploadProgress
-}) {
+
+function xhrUpload({ method, path, formData, onUploadProgress }) {
   return new Promise((resolve) => {
     const xhr = new XMLHttpRequest();
 
@@ -258,10 +251,7 @@ function xhrUpload({
     const auth = authHeader(path);
 
     if (auth.Authorization) {
-      xhr.setRequestHeader(
-        'Authorization',
-        auth.Authorization
-      );
+      xhr.setRequestHeader('Authorization', auth.Authorization);
     }
 
     xhr.setRequestHeader('Accept', 'application/json');
@@ -274,21 +264,15 @@ function xhrUpload({
       }
     };
 
-    xhr.onload = () => {
-      resolve({
-        status: xhr.status,
-        data: parseJson(xhr.responseText),
-      });
-    };
+    xhr.onload = () => resolve({
+      status: xhr.status,
+      data: parseJson(xhr.responseText),
+    });
 
-    xhr.onerror = () => {
-      resolve({
-        status: 0,
-        data: {
-          message: 'Unable to upload files. Check your connection.',
-        },
-      });
-    };
+    xhr.onerror = () => resolve({
+      status: 0,
+      data: null
+    });
 
     xhr.send(formData);
   });
@@ -319,6 +303,7 @@ export async function request(method, path, options = {}) {
       onUploadProgress,
       token: PUBLIC_PATHS.has(path) ? null : accessToken,
     });
+
   } else if (formData) {
     result = await xhrUpload({
       method,
@@ -326,13 +311,14 @@ export async function request(method, path, options = {}) {
       formData,
       onUploadProgress,
     });
+
   } else {
     result = await fetchRequest({
       method,
       path,
       query,
       body,
-      timeoutMs,
+      timeoutMs
     });
   }
 
@@ -397,7 +383,7 @@ export function errorMessage(error) {
       return 'Too many requests at once. Please wait a moment and try again.';
 
     case 0:
-      return 'We could not reach the server. Please check your connection and try again.';
+      return error.message || 'We could not reach the server. Please check your connection and try again.';
 
     default:
       return error.message ||
@@ -421,8 +407,4 @@ export function fieldErrors(error) {
 
 export const isRetryable = (error) =>
   error instanceof ApiError &&
-  (
-    error.status === 0 ||
-    error.status >= 500 ||
-    error.status === 429
-  );
+  (error.status === 0 || error.status >= 500 || error.status === 429);

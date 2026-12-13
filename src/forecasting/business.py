@@ -14,6 +14,10 @@ MODEL_HORIZON = 16  # Keep the 16-day chronological evaluation window.
 MAX_FORECAST_HORIZON = 28
 MIN_HISTORY_DAYS = 60
 
+# Optional business attributes that can legitimately help explain demand.
+# Current stock is deliberately excluded because observed stock can censor sales.
+OPTIONAL_DEMAND_FEATURES = ("current_price", "unit_cost", "pack_size")
+
 
 def prepare_business_data(df):
     """
@@ -58,10 +62,23 @@ def prepare_business_data(df):
     aggregations = {"sales": "sum"}
 
     if "onpromotion" in data.columns:
+        # Keep unknown historical promotion values missing. Only future
+        # promotion values default to zero and are disclosed as an assumption.
         data["onpromotion"] = pd.to_numeric(
             data["onpromotion"], errors="coerce"
-        ).fillna(0)
+        )
         aggregations["onpromotion"] = "max"
+
+    # Preserve actual, reviewed product attributes in the daily training data.
+    # They are aggregated as observed values, never derived from sales/revenue.
+    for feature in OPTIONAL_DEMAND_FEATURES:
+        if feature in data.columns:
+            data[feature] = pd.to_numeric(data[feature], errors="coerce")
+            aggregations[feature] = "mean"
+
+    if "product_category" in data.columns:
+        data["product_category"] = data["product_category"].astype("string").str.strip()
+        aggregations["product_category"] = "first"
 
     data = (
         data.groupby(
@@ -108,9 +125,28 @@ def build_business_features(data, horizon):
     future = active.merge(future_dates, how="cross")
     future["sales"] = np.nan
 
-    # Future promotions are unknown unless supplied
-    # by a separate future-promotion data source.
+    # Future promotions are unknown unless supplied by a separate future file.
     future["onpromotion"] = 0
+
+    # For reviewed product attributes with no future schedule, carry forward
+    # the last actual observation for that store/product. This is an explicit
+    # persistence assumption, not a claim that the value cannot change.
+    carry_forward_features = list(OPTIONAL_DEMAND_FEATURES)
+    if "product_category" in data.columns:
+        carry_forward_features.append("product_category")
+    for feature in carry_forward_features:
+        if feature not in data.columns:
+            continue
+        observed = data.dropna(subset=[feature]).sort_values("date")
+        if observed.empty:
+            continue
+        latest = (
+            observed.groupby(["store_nbr", "family"], as_index=False)
+            .tail(1)[["store_nbr", "family", feature]]
+        )
+        future = future.merge(
+            latest, on=["store_nbr", "family"], how="left", validate="many_to_one"
+        )
 
     full = pd.concat(
         [data, future],
@@ -134,6 +170,10 @@ def build_business_features(data, horizon):
     full["family_code"] = (
         full["family"].astype("category").cat.codes
     )
+    if "product_category" in full.columns:
+        full["product_category_code"] = (
+            full["product_category"].astype("category").cat.codes
+        )
 
     known = full[full["date"] <= last_date].copy()
     future_features = full[full["date"] > last_date].copy()
@@ -186,6 +226,11 @@ def forecast_business(df, horizon=7):
     test["predicted_sales"] = predict(evaluation_model, test)
     evaluation_prediction_time = perf_counter() - start
 
+    # Transparent non-ML comparator: the trailing 28-day average feature,
+    # shifted by the evaluation horizon so it contains no test-period sales.
+    baseline_source = test["roll_mean_28"] if "roll_mean_28" in test.columns else test["lag_28"]
+    test["baseline_sales"] = pd.to_numeric(baseline_source, errors="coerce").fillna(0).clip(lower=0)
+
     evaluation_mae = float(
         mae(test["sales"], test["predicted_sales"])
     )
@@ -195,6 +240,34 @@ def forecast_business(df, horizon=7):
         if test["sales"].sum() > 0
         else None
     )
+    baseline_mae = float(mae(test["sales"], test["baseline_sales"]))
+    baseline_wape = (
+        float(wape(test["sales"], test["baseline_sales"]))
+        if test["sales"].sum() > 0 else None
+    )
+    improvement_pct = (
+        ((baseline_wape - evaluation_wape) / baseline_wape) * 100
+        if baseline_wape is not None and baseline_wape > 0 and evaluation_wape is not None
+        else None
+    )
+
+    evaluation_series = (
+        test.groupby("date", as_index=False)[["sales", "predicted_sales", "baseline_sales"]]
+        .sum()
+        .sort_values("date")
+    )
+    evaluation_records = [
+        {"date": row.date.strftime("%Y-%m-%d"), "actual_sales": round(float(row.sales), 2),
+         "forecast_sales": round(float(row.predicted_sales), 2), "baseline_sales": round(float(row.baseline_sales), 2)}
+        for row in evaluation_series.itertuples(index=False)
+    ]
+    by_family_records = []
+    for family, group in test.groupby("family"):
+        total_actual = float(group["sales"].sum())
+        by_family_records.append({
+            "family": str(family),
+            "wape": round(float(wape(group["sales"], group["predicted_sales"])), 4) if total_actual > 0 else None,
+        })
 
     start = perf_counter()
     final_model = fit_model(known)
@@ -210,9 +283,13 @@ def forecast_business(df, horizon=7):
         future_features["predicted_sales"].clip(lower=0)
     )
 
+    future_features["baseline_sales"] = pd.to_numeric(
+        future_features.get("roll_mean_28", future_features.get("lag_28")), errors="coerce"
+    ).fillna(0).clip(lower=0)
+
     forecast = (
         future_features[
-            ["date", "store_nbr", "family", "predicted_sales"]
+            ["date", "store_nbr", "family", "predicted_sales", "baseline_sales"]
         ]
         .sort_values(["date", "store_nbr", "family"])
     )
@@ -223,7 +300,8 @@ def forecast_business(df, horizon=7):
             "date": row.date.strftime("%Y-%m-%d"),
             "store_nbr": int(row.store_nbr),
             "family": str(row.family),
-            "predicted_sales": round(float(row.predicted_sales), 2)
+            "predicted_sales": round(float(row.predicted_sales), 2),
+            "baseline_sales": round(float(row.baseline_sales), 2)
         }
         for row in forecast.itertuples(index=False)
     ]
@@ -245,6 +323,11 @@ def forecast_business(df, horizon=7):
     return {
         "model": "HistGradientBoostingRegressor",
         "model_type": "trained_machine_learning",
+        "features_used": list(getattr(final_model, "optistock_feature_columns_", [])),
+        "business_attributes_used": [
+            feature for feature in OPTIONAL_DEMAND_FEATURES
+            if feature in getattr(final_model, "optistock_feature_columns_", [])
+        ],
         "training_rows": int(len(train)),
         "evaluation_rows": int(len(test)),
         "history_days": int(unique_days),
@@ -256,11 +339,18 @@ def forecast_business(df, horizon=7):
                 if evaluation_wape is not None
                 else None
             ),
+            "baseline_mae": round(baseline_mae, 4),
+            "baseline_wape": round(baseline_wape, 4) if baseline_wape is not None else None,
+            "improvement_pct": round(improvement_pct, 2) if improvement_pct is not None else None,
             "test_start": str(test_start.date()),
             "test_end": str(last_date.date())
         },
+        "evaluation_series": evaluation_records,
+        "by_family": by_family_records,
         "assumptions": [
-            "Future promotions are assumed to be zero.",
+            "Future promotions are assumed to be zero unless a future promotion schedule is supplied.",
+            "The latest observed product price, unit cost and pack size are carried forward when those attributes are available; future changes are not known.",
+            "Current stock is not used as a demand predictor because stockouts can censor observed sales.",
             "National holiday information is unavailable unless supplied separately."
         ],
         "forecast": forecast_records

@@ -103,7 +103,28 @@ class Supplier(Base):
     contact = Column(String(150), nullable=True)
     email = Column(String(254), nullable=True)
     phone = Column(String(40), nullable=True)
+    avg_lead_time_days = Column(Float, nullable=True)
+    lead_time_std_days = Column(Float, nullable=True)
+    on_time_rate_pct = Column(Float, nullable=True)
+    delivery_count = Column(Integer, nullable=False, default=0)
     created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class SupplierProductLink(Base):
+    __tablename__ = "business_supplier_products"
+
+    id = Column(String, primary_key=True)
+    business_id = Column(String, ForeignKey("businesses.id"), index=True, nullable=False)
+    supplier_id = Column(String, ForeignKey("business_suppliers.id"), index=True, nullable=False)
+    product_id = Column(String(150), nullable=False)
+    lead_time_days = Column(Integer, nullable=True)
+    minimum_order_quantity = Column(Float, nullable=True)
+    is_primary = Column(Integer, nullable=False, default=0)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("business_id", "supplier_id", "product_id"),
+    )
 
 
 class BusinessAssumption(Base):
@@ -118,6 +139,8 @@ class BusinessAssumption(Base):
     target_margin_pct = Column(Float, default=25)
     maximum_price_change_pct = Column(Float, default=10)
     forecast_horizon_days = Column(Integer, default=7)
+    currency_code = Column(String(3), default="INR")
+    currency_symbol = Column(String(8), default="₹")
     updated_at = Column(DateTime, default=datetime.utcnow)
 
 
@@ -134,6 +157,34 @@ class UserInvitation(Base):
 
 
 Base.metadata.create_all(bind=engine)
+
+# Safe additive migration for supplier delivery evidence. Existing business
+# supplier records are preserved and remain tenant-scoped.
+with engine.begin() as connection:
+    supplier_columns = {row[1] for row in connection.exec_driver_sql("PRAGMA table_info(business_suppliers)").fetchall()}
+    migrations = {
+        "avg_lead_time_days": "FLOAT",
+        "lead_time_std_days": "FLOAT",
+        "on_time_rate_pct": "FLOAT",
+        "delivery_count": "INTEGER NOT NULL DEFAULT 0",
+    }
+    for column_name, sql_type in migrations.items():
+        if column_name not in supplier_columns:
+            connection.exec_driver_sql(f"ALTER TABLE business_suppliers ADD COLUMN {column_name} {sql_type}")
+
+# Safe additive migration for primary supplier metadata on existing links.
+with engine.begin() as connection:
+    link_columns = {row[1] for row in connection.exec_driver_sql("PRAGMA table_info(business_supplier_products)").fetchall()}
+    if "is_primary" not in link_columns:
+        connection.exec_driver_sql("ALTER TABLE business_supplier_products ADD COLUMN is_primary INTEGER NOT NULL DEFAULT 0")
+
+# Add new business settings safely to existing SQLite databases.
+with engine.begin() as connection:
+    assumption_columns = {row[1] for row in connection.exec_driver_sql("PRAGMA table_info(business_assumptions)").fetchall()}
+    if "currency_code" not in assumption_columns:
+        connection.exec_driver_sql("ALTER TABLE business_assumptions ADD COLUMN currency_code VARCHAR(3) NOT NULL DEFAULT 'INR'")
+    if "currency_symbol" not in assumption_columns:
+        connection.exec_driver_sql("ALTER TABLE business_assumptions ADD COLUMN currency_symbol VARCHAR(8) NOT NULL DEFAULT '₹'")
 
 # Add alert metadata to existing SQLite databases without deleting records.
 with engine.begin() as connection:
@@ -167,13 +218,11 @@ def fail(status, message):
 
 
 def get_ready_data(db, user):
+    """Return validated sales history when present; inventory-only is valid."""
     upload = ready_upload(db, user)
-
     if not upload:
-        fail(404, "Upload and validate your business sales data first.")
-
+        return None, pd.DataFrame(columns=["date", "store_nbr", "family", "sales", "sales_measure"])
     data = read_business_data(upload)
-
     return upload, data
 
 
@@ -183,9 +232,17 @@ def get_assumptions(db, business_id):
     ).first()
 
     if not settings:
+        business = db.query(Business).filter(Business.id == business_id).first()
+        currency_defaults = {
+            "IN": ("INR", "₹"), "CN": ("CNY", "¥"), "JP": ("JPY", "¥"),
+            "US": ("USD", "$"), "GB": ("GBP", "£"), "CA": ("CAD", "$"), "AU": ("AUD", "$"),
+        }
+        code, symbol = currency_defaults.get(getattr(business, "country_code", "IN"), ("INR", "₹"))
         settings = BusinessAssumption(
             id=str(uuid.uuid4()),
-            business_id=business_id
+            business_id=business_id,
+            currency_code=code,
+            currency_symbol=symbol,
         )
         db.add(settings)
         db.commit()
@@ -201,6 +258,8 @@ def assumptions_response(item):
         "target_margin_pct": item.target_margin_pct,
         "maximum_price_change_pct": item.maximum_price_change_pct,
         "forecast_horizon_days": item.forecast_horizon_days,
+        "currency_code": item.currency_code or "INR",
+        "currency_symbol": item.currency_symbol or "₹",
         "updated_at": item.updated_at.isoformat()
     }
 
@@ -441,10 +500,17 @@ def get_inventory_risk(
     user: User = Depends(current_user),
     db: Session = Depends(get_db)
 ):
-    _, data = get_ready_data(db, user)
-    settings = get_assumptions(db, user.business_id)
-    forecast = get_forecast_for_inventory(data, horizon)
+    upload, data = get_ready_data(db, user)
     items = db.query(Inventory).filter(Inventory.business_id == user.business_id).all()
+    if not items:
+        return {**paginate_rows([], {"page": page, "page_size": page_size, "sort_by": sort_by, "sort_dir": sort_dir, "search": search}), "business_id": user.business_id, "items_analyzed": 0, "availability": {"available": False, "reason": "Upload or enter current inventory before calculating stock risk."}}
+    if upload is None or data.empty:
+        return {**paginate_rows([], {"page": page, "page_size": page_size, "sort_by": sort_by, "sort_dir": sort_dir, "search": search}), "business_id": user.business_id, "items_analyzed": 0, "availability": {"available": False, "reason": "Inventory records are available, but demand-risk calculations need validated unit-sales history."}}
+    settings = get_assumptions(db, user.business_id)
+    try:
+        forecast = get_forecast_for_inventory(data, horizon)
+    except Exception as error:
+        return {**paginate_rows([], {"page": page, "page_size": page_size, "sort_by": sort_by, "sort_dir": sort_dir, "search": search}), "business_id": user.business_id, "items_analyzed": 0, "availability": {"available": False, "reason": str(error)}}
     results = []
     active_alert_keys = set()
 
@@ -508,10 +574,17 @@ def get_reorder_recommendations(
     user: User = Depends(current_user),
     db: Session = Depends(get_db)
 ):
-    _, data = get_ready_data(db, user)
-    settings = get_assumptions(db, user.business_id)
-    forecast = get_forecast_for_inventory(data, horizon)
+    upload, data = get_ready_data(db, user)
     inventory = db.query(Inventory).filter(Inventory.business_id == user.business_id).all()
+    if not inventory:
+        return {**paginate_rows([], {"page": page, "page_size": page_size, "sort_by": sort_by, "sort_dir": sort_dir, "search": search}), "availability": {"available": False, "reason": "Upload or enter current inventory before calculating reorder quantities."}}
+    if upload is None or data.empty:
+        return {**paginate_rows([], {"page": page, "page_size": page_size, "sort_by": sort_by, "sort_dir": sort_dir, "search": search}), "availability": {"available": False, "reason": "Reorder quantities require validated unit-sales history and a trained demand forecast."}}
+    settings = get_assumptions(db, user.business_id)
+    try:
+        forecast = get_forecast_for_inventory(data, horizon)
+    except Exception as error:
+        return {**paginate_rows([], {"page": page, "page_size": page_size, "sort_by": sort_by, "sort_dir": sort_dir, "search": search}), "availability": {"available": False, "reason": str(error)}}
     rows = []
 
     for item in inventory:
@@ -526,7 +599,10 @@ def get_reorder_recommendations(
                 old.status = "superseded"
             continue
         quantity = float(risk["reorder_quantity"])
+        minimum_order = float(item.minimum_order_quantity) if item.minimum_order_quantity and item.minimum_order_quantity > 0 else None
         pack_size = float(item.pack_size) if item.pack_size and item.pack_size > 0 else None
+        if minimum_order:
+            quantity = max(quantity, minimum_order)
         if pack_size:
             quantity = float(np.ceil(quantity / pack_size) * pack_size)
         else:
@@ -638,10 +714,12 @@ def get_dead_stock(
     user: User = Depends(current_user),
     db: Session = Depends(get_db)
 ):
-    _, data = get_ready_data(db, user)
+    upload, data = get_ready_data(db, user)
     inventory = db.query(Inventory).filter(Inventory.business_id == user.business_id).all()
     from api.business_metrics import calculate_dead_stock
-    results = calculate_dead_stock(data, inventory)
+    measures = set(data["sales_measure"].dropna().astype(str).str.strip().str.lower().unique()) if "sales_measure" in data.columns else set()
+    unit_sales_available = upload is not None and not data.empty and measures == {"units"}
+    results = calculate_dead_stock(data, inventory) if unit_sales_available else []
     active_keys = set()
     for row in results:
         key = f"dead_stock:{row['inventory_id']}"
@@ -659,7 +737,7 @@ def get_dead_stock(
         results = [row for row in results if row["family"] == family]
     if suggested_action:
         results = [row for row in results if row["suggested_action"] == suggested_action]
-    return {**paginate_rows(results, {"page": page, "page_size": page_size, "sort_by": sort_by or "days_since_last_sale", "sort_dir": sort_dir, "search": search}), "warning": "Dead-stock status is a sales-history indicator, not proof that a product is obsolete."}
+    return {**paginate_rows(results, {"page": page, "page_size": page_size, "sort_by": sort_by or "days_since_last_sale", "sort_dir": sort_dir, "search": search}), "availability": {"available": unit_sales_available, "reason": None if unit_sales_available else "Dead-stock analysis requires dated unit-sales history. Revenue totals and current stock alone cannot prove that a product is unsold."}, "warning": "Dead-stock status is a sales-history indicator, not proof that a product is obsolete."}
 
 
 # ============================================================
@@ -763,17 +841,18 @@ def get_pricing_recommendations(
             "status": recommendation.status,
             "decision": recommendation.status if recommendation.status != "pending" else None,
             "note": recommendation.decision_note,
-            "is_assumed": True
+            "is_assumed": False
         })
 
     db.commit()
+    cost_inputs_available = any(float(item.unit_cost or 0) > 0 and float(item.selling_price or 0) > 0 for item in items)
     if store_nbr is not None:
         rows = [row for row in rows if row["store_nbr"] == store_nbr]
     if family:
         rows = [row for row in rows if row["family"] == family]
     if status:
         rows = [row for row in rows if row["status"] == status]
-    return {**paginate_rows(rows, {"page": page, "page_size": page_size, "sort_by": sort_by or "recommended_price", "sort_dir": sort_dir, "search": search}), "method": "cost_and_target_margin", "limitation": "Demand elasticity is not estimated; expected demand change is therefore unavailable."}
+    return {**paginate_rows(rows, {"page": page, "page_size": page_size, "sort_by": sort_by or "recommended_price", "sort_dir": sort_dir, "search": search}), "availability": {"available": cost_inputs_available, "reason": None if cost_inputs_available else "Dynamic pricing requires an actual unit_cost and current selling price for the same product. A selling price alone is not a cost."}, "method": "cost_and_target_margin", "limitation": "Demand elasticity is not estimated; expected demand change is therefore unavailable."}
 
 
 @router.post("/pricing/{recommendation_id}/decision")
@@ -893,56 +972,43 @@ def mark_alert_read(
 
 @router.get("/suppliers")
 def get_suppliers(
+    risk_level: Optional[str] = None,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(25, ge=1, le=100),
+    sort_by: Optional[str] = None,
+    sort_dir: str = "asc",
+    search: Optional[str] = None,
     user: User = Depends(current_user),
     db: Session = Depends(get_db)
 ):
     records = db.query(Supplier).filter(
         Supplier.business_id == user.business_id
     ).order_by(Supplier.name).all()
-
-    # Also show supplier names detected in the latest upload.
-    upload = ready_upload(db, user)
-    detected_names = []
-
-    if upload:
-        data = read_business_data(upload)
-
-        if "supplier_name" in data.columns:
-            detected_names = (
-                data["supplier_name"]
-                .dropna()
-                .astype(str)
-                .str.strip()
-                .unique()
-                .tolist()
-            )
-
-    saved_names = {item.name.lower() for item in records}
-
-    result = [
-        {
-            "id": item.id,
-            "name": item.name,
-            "contact": item.contact,
-            "email": item.email,
-            "phone": item.phone,
-            "source": "saved"
-        }
-        for item in records
-    ]
-
-    for name in detected_names:
-        if name and name.lower() not in saved_names:
-            result.append({
-                "id": None,
-                "name": name,
-                "contact": None,
-                "email": None,
-                "phone": None,
-                "source": "uploaded_data"
-            })
-
-    return result
+    results = []
+    for supplier in records:
+        links = db.query(SupplierProductLink).filter(
+            SupplierProductLink.business_id == user.business_id,
+            SupplierProductLink.supplier_id == supplier.id,
+        ).all()
+        lead_times = [int(link.lead_time_days) for link in links if link.lead_time_days is not None and link.lead_time_days > 0]
+        results.append({
+            "supplier_id": supplier.id,
+            "supplier_name": supplier.name,
+            "contact": supplier.contact,
+            "email": supplier.email,
+            "phone": supplier.phone,
+            "products_count": len({link.product_id for link in links}),
+            "avg_lead_time_days": supplier.avg_lead_time_days if supplier.avg_lead_time_days is not None else (round(sum(lead_times) / len(lead_times), 1) if lead_times else None),
+            "lead_time_std_days": supplier.lead_time_std_days,
+            "on_time_rate_pct": supplier.on_time_rate_pct,
+            "delivery_count": int(supplier.delivery_count or 0),
+            "risk_level": ("high" if supplier.on_time_rate_pct is not None and supplier.on_time_rate_pct < 80 else "medium" if supplier.on_time_rate_pct is not None and supplier.on_time_rate_pct < 90 else "low" if supplier.on_time_rate_pct is not None else None),
+            "is_assumed": False,
+            "source": "uploaded_supplier_records",
+        })
+    if risk_level:
+        results = [row for row in results if row.get("risk_level") == risk_level.lower()]
+    return {**paginate_rows(results, {"page": page, "page_size": page_size, "sort_by": sort_by or "supplier_name", "sort_dir": sort_dir, "search": search}), "availability": {"available": bool(records), "delivery_performance_available": any(row.get("delivery_count", 0) for row in results), "reason": None if records else "Upload and approve supplier records to view supplier details. Delivery reliability requires receipt history."}}
 
 
 # ============================================================
@@ -966,7 +1032,9 @@ def run_what_if(
 ):
     if user.role not in ("owner", "manager"):
         fail(403, "Your role cannot run What-If simulations.")
-    _, data = get_ready_data(db, user)
+    upload, data = get_ready_data(db, user)
+    if upload is None or data.empty:
+        fail(422, "What-If simulations require validated unit-sales history and a trained business forecast. Inventory-only data is not enough.")
     item = db.query(Inventory).filter(
         Inventory.business_id == user.business_id,
         Inventory.store_nbr == body.store_nbr,
@@ -976,7 +1044,10 @@ def run_what_if(
         fail(404, "Inventory item not found. Upload current stock or add it in Inventory first.")
 
     settings = get_assumptions(db, user.business_id)
-    forecast = get_forecast_for_inventory(data, body.horizon_days)
+    try:
+        forecast = get_forecast_for_inventory(data, body.horizon_days)
+    except Exception as error:
+        fail(422, str(error))
     selected = forecast[
         (forecast["store_nbr"] == body.store_nbr)
         & (forecast["family"].astype(str) == body.family)
@@ -1033,6 +1104,14 @@ def run_what_if(
         "store_nbr": body.store_nbr,
         "family": body.family,
         "horizon_days": body.horizon_days,
+        "inputs": {
+            "store_nbr": body.store_nbr,
+            "family": body.family,
+            "horizon_days": body.horizon_days,
+            "price_change_pct": body.price_change_pct,
+            "demand_change_pct": body.demand_change_pct,
+            "supplier_delay_days": body.supplier_delay_days,
+        },
         "baseline": baseline,
         "scenario": scenario,
         "is_assumed": bool(body.demand_change_pct or body.supplier_delay_days or not item.lead_time_days),
@@ -1058,7 +1137,9 @@ class AssumptionsBody(BaseModel):
     default_lead_time_days: int = Field(ge=1, le=365)
     target_margin_pct: float = Field(gt=0, lt=90)
     maximum_price_change_pct: float = Field(gt=0, le=50)
-    forecast_horizon_days: int = Field(ge=1, le=16)
+    forecast_horizon_days: int = Field(ge=1, le=28)
+    currency_code: str = Field(default="INR", min_length=3, max_length=3)
+    currency_symbol: str = Field(default="₹", min_length=1, max_length=8)
 
 
 @router.get("/assumptions")

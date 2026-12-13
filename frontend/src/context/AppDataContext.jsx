@@ -1,129 +1,71 @@
-
-import { createContext, useCallback, useContext, useMemo, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import * as api from '../api/endpoints.js';
 import { useApi } from '../hooks/useApi.js';
 import { LoadingState, ErrorState } from '../components/States.jsx';
 import { addDays } from '../utils/dates.js';
 
 const AppDataContext = createContext(null);
-
-// Temporary defaults for the current Ecuador sample dataset.
+const WORKFLOW_KEY = 'optistock.uploadWorkflow.v1';
 const DEFAULT_ASSUMPTIONS = {
-  currency_code: 'USD',
-  currency_symbol: '$',
+  currency_code: 'INR', currency_symbol: '₹', default_lead_time_days: 7,
+  safety_stock_days: 2, target_margin_pct: 25, maximum_price_change_pct: 10,
+  forecast_horizon_days: 7,
 };
+
+function readWorkflow() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(WORKFLOW_KEY) || '{}');
+    // Browser File objects cannot be serialized. The server already owns uploaded files;
+    // keep dataset id, discovery, mappings, decisions and results across route/reload.
+    return { ...saved, selectedFiles: [] };
+  } catch { return {}; }
+}
 
 export function AppDataProvider({ children }) {
-  const {
-    data,
-    loading,
-    slow,
-    error,
-    reload,
-    setData,
-  } = useApi(
-    async () => {
-      // Load filters from the actual FastAPI backend.
-     const [filters, marketsResponse] = await Promise.all([
-  api.getFilters(),
-  api.getMarkets(),
-]);
-
-return {
-  markets: Array.isArray(marketsResponse?.markets)
-    ? marketsResponse.markets
-    : [],
-  filters,
-  assumptions: DEFAULT_ASSUMPTIONS,
-};
-    },
-    []
-  );
+  const { data, loading, slow, error, reload, setData } = useApi(async () => {
+    const [filters, marketsResponse, assumptionsResponse] = await Promise.all([
+      api.getBusinessFilters(), api.getMarkets(), api.getAssumptions(),
+    ]);
+    return {
+      markets: Array.isArray(marketsResponse?.markets) ? marketsResponse.markets : [],
+      filters: filters || {},
+      assumptions: { ...DEFAULT_ASSUMPTIONS, ...(assumptionsResponse || {}) },
+    };
+  }, []);
 
   const [selectedCity, setSelectedCity] = useState(null);
+  const [uploadWorkflow, setUploadWorkflow] = useState(readWorkflow);
 
-  const setAssumptions = useCallback(
-    (assumptions) => {
-      setData((current) => ({
-        ...current,
-        assumptions,
-      }));
-    },
-    [setData]
-  );
+  useEffect(() => {
+    try {
+      const { selectedFiles, ...persistable } = uploadWorkflow || {};
+      localStorage.setItem(WORKFLOW_KEY, JSON.stringify(persistable));
+    } catch { /* session storage may be disabled; in-memory workflow still works */ }
+  }, [uploadWorkflow]);
+
+  const setAssumptions = useCallback((assumptions) => {
+    setData((current) => ({ ...current, assumptions }));
+  }, [setData]);
 
   const value = useMemo(() => {
     if (!data) return null;
-
     const filters = data.filters || {};
-    const assumptions =
-      data.assumptions || DEFAULT_ASSUMPTIONS;
-
+    const assumptions = data.assumptions || DEFAULT_ASSUMPTIONS;
     return {
-      markets: data.markets || [],
-      market: null,
-
-      selectedCity,
-      setSelectedCity,
-
-      stores: Array.isArray(filters.stores)
-        ? filters.stores
-        : [],
-
-      families: Array.isArray(filters.families)
-        ? filters.families
-        : [],
-
-      date_min: filters.date_min || null,
-      date_max: filters.date_max || null,
-
-      forecast_start: filters.date_max
-        ? addDays(filters.date_max, 1)
-        : null,
-
-      assumptions,
-
-      currency_symbol:
-        assumptions.currency_symbol || '$',
-
-      currency_code:
-        assumptions.currency_code || 'USD',
-
-      setAssumptions,
+      markets: data.markets || [], market: null, selectedCity, setSelectedCity,
+      uploadWorkflow, setUploadWorkflow,
+      stores: Array.isArray(filters.stores) ? filters.stores : [],
+      families: Array.isArray(filters.families) ? filters.families : [],
+      date_min: filters.date_min || null, date_max: filters.date_max || null,
+      forecast_start: filters.date_max ? addDays(filters.date_max, 1) : null,
+      assumptions, currency_symbol: assumptions.currency_symbol || '₹',
+      currency_code: assumptions.currency_code || 'INR', setAssumptions,
       reloadAppData: reload,
     };
-  }, [
-    data,
-    selectedCity,
-    setAssumptions,
-    reload,
-  ]);
+  }, [data, selectedCity, uploadWorkflow, setAssumptions, reload]);
 
-  if (!value) {
-    return (
-      <div className="boot-screen">
-        {loading || !error ? (
-          <LoadingState
-            slow={slow}
-            label="Loading your workspace..."
-          />
-        ) : (
-          <ErrorState
-            error={error}
-            onRetry={reload}
-          />
-        )}
-      </div>
-    );
-  }
-
-  return (
-    <AppDataContext.Provider value={value}>
-      {children}
-    </AppDataContext.Provider>
-  );
+  if (!value) return <div className="boot-screen">{loading || !error ? <LoadingState slow={slow} label="Loading your workspace..." /> : <ErrorState error={error} onRetry={reload} />}</div>;
+  return <AppDataContext.Provider value={value}>{children}</AppDataContext.Provider>;
 }
 
-export function useAppData() {
-  return useContext(AppDataContext);
-}
+export function useAppData() { return useContext(AppDataContext); }

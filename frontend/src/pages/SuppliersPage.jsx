@@ -32,6 +32,7 @@ export default function SuppliersPage() {
     { key: 'lead_time_std_days', label: 'Variation (± days)', numeric: true, render: (r) => formatNumber(r.lead_time_std_days, 1) },
     { key: 'on_time_rate_pct', label: 'On time', numeric: true, render: (r) => formatPct(r.on_time_rate_pct) },
     { key: 'products_count', label: 'Products', numeric: true, render: (r) => formatNumber(r.products_count) },
+    { key: 'delivery_count', label: 'Deliveries', numeric: true, render: (r) => formatNumber(r.delivery_count) },
     { key: 'risk_level', label: 'Risk', render: (r) => <RiskBadge level={r.risk_level} /> },
   ];
 

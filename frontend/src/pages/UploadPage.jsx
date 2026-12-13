@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import PageHeader from '../components/PageHeader.jsx';
 import { SelectField, TextField, FormError } from '../components/Fields.jsx';
@@ -24,12 +24,22 @@ const ROLE_OPTIONS = [
   { value: 'sales_history', label: 'Sales history' },
   { value: 'inventory', label: 'Current inventory / stock' },
   { value: 'pricing', label: 'Product pricing' },
-  { value: 'orders', label: 'Order headers' },
-  { value: 'sales_line_items', label: 'Sales / order line items' },
+  { value: 'orders', label: 'Order headers / invoices' },
+  { value: 'sales_line_items', label: 'Order lines / sales line items' },
   { value: 'products', label: 'Product catalogue' },
   { value: 'customers', label: 'Customer records' },
   { value: 'suppliers', label: 'Supplier records' },
-  { value: 'product_supplier', label: 'Product-supplier relationships' },
+  { value: 'product_supplier', label: 'Product–supplier relationships' },
+  { value: 'transactions', label: 'Daily transaction counts' },
+  { value: 'holiday_calendar', label: 'Holiday / event calendar' },
+  { value: 'oil_prices', label: 'External market time series' },
+  { value: 'store_info', label: 'Store / branch information' },
+  { value: 'promotions', label: 'Promotion schedule' },
+  { value: 'purchase_orders', label: 'Purchase order headers' },
+  { value: 'purchase_order_items', label: 'Purchase order line items' },
+  { value: 'receipts', label: 'Goods receipts / deliveries' },
+  { value: 'returns', label: 'Customer returns' },
+  { value: 'stock_movements', label: 'Stock movement ledger' },
   { value: 'reference', label: 'Reference data (preserve for later)' },
   { value: 'ignore', label: 'Do not use in this dataset' },
 ];
@@ -38,7 +48,8 @@ const FIELD_OPTIONS = [
   { value: 'transaction_date', label: 'Transaction / sales date' },
   { value: 'product_id', label: 'Product ID / SKU / barcode' },
   { value: 'product_name', label: 'Product / item name' },
-  { value: 'category', label: 'Product category / family' },
+  { value: 'category', label: 'Product category' },
+  { value: 'product_family', label: 'Product family' },
   { value: 'quantity_sold', label: 'Quantity / units sold' },
   { value: 'revenue', label: 'Revenue / sales amount' },
   { value: 'sales_measure', label: 'Generic sales value (units or revenue)' },
@@ -47,8 +58,6 @@ const FIELD_OPTIONS = [
   { value: 'unit_price', label: 'Selling price / unit price' },
   { value: 'unit_cost', label: 'Purchase cost / unit cost' },
   { value: 'supplier_id', label: 'Supplier ID' },
-  { value: 'customer_id', label: 'Customer ID' },
-  { value: 'invoice_id', label: 'Invoice / order ID' },
   { value: 'supplier_name', label: 'Supplier / vendor name' },
   { value: 'lead_time_days', label: 'Supplier lead time (days)' },
   { value: 'pack_size', label: 'Pack size' },
@@ -56,23 +65,17 @@ const FIELD_OPTIONS = [
 ];
 
 const ROLE_FIELDS = {
-  orders: ['transaction_date', 'invoice_id', 'customer_id', 'revenue', 'discount'],
-  sales_line_items: ['transaction_date', 'invoice_id', 'product_id', 'quantity_sold', 'unit_price', 'discount'],
-  products: ['product_id', 'product_name', 'category', 'current_stock', 'unit_price'],
-  customers: ['customer_id'],
-  suppliers: ['supplier_id', 'supplier_name', 'lead_time_days'],
-  product_supplier: ['product_id', 'supplier_id', 'lead_time_days', 'pack_size'],
   sales_history: [
-    'transaction_date', 'product_id', 'product_name', 'category', 'store_id',
+    'transaction_date', 'product_id', 'product_name', 'category', 'product_family', 'store_id',
     'quantity_sold', 'revenue', 'sales_measure', 'unit_price', 'unit_cost',
     'current_stock', 'supplier_name', 'lead_time_days', 'pack_size', 'discount',
   ],
   inventory: [
-    'transaction_date', 'product_id', 'product_name', 'category', 'store_id', 'current_stock',
+    'transaction_date', 'product_id', 'product_name', 'category', 'product_family', 'store_id', 'current_stock',
     'unit_cost', 'unit_price', 'supplier_name', 'lead_time_days', 'pack_size',
   ],
   pricing: [
-    'product_id', 'product_name', 'category', 'store_id', 'unit_price',
+    'product_id', 'product_name', 'category', 'product_family', 'store_id', 'unit_price',
     'unit_cost', 'supplier_name',
   ],
 };
@@ -90,22 +93,60 @@ const COLUMN_MEANING_OPTIONS = [
   { value: 'external_factor', label: 'External business factor / market indicator' },
   { value: 'store_type', label: 'Store / outlet type' },
   { value: 'store_cluster', label: 'Store / location group or cluster' },
-  { value: 'cluster_id', label: 'Cluster identifier' },
-  { value: 'reference_date', label: 'Reference / external data date' },
-  { value: 'event_date', label: 'Event / holiday date' },
-  { value: 'city', label: 'City / town' },
-  { value: 'region', label: 'State / region / province' },
-  { value: 'row_id', label: 'Source row identifier' },
   { value: 'boolean_flag', label: 'Yes / no flag' },
   { value: 'time_of_day', label: 'Time of day' },
   { value: 'customer_id', label: 'Customer identifier' },
+  { value: 'customer_name', label: 'Customer name' },
   { value: 'invoice_id', label: 'Invoice / order identifier' },
   { value: 'payment_method', label: 'Payment method' },
   { value: 'movement_type', label: 'Stock movement type' },
-  { value: 'record_created_date', label: 'Record creation date (not sales date)' },
-  { value: 'minimum_order_quantity', label: 'Minimum order quantity' },
-  { value: 'supply_frequency_days', label: 'Supply frequency (days)' },
   { value: 'other_attribute', label: 'Other business attribute' },
+  { value: 'delivery_status', label: 'Supplier delivery status' },
+  { value: 'ordered_quantity', label: 'Quantity ordered' },
+  { value: 'received_quantity', label: 'Quantity received' },
+  { value: 'accepted_quantity', label: 'Quantity accepted' },
+  { value: 'rejected_quantity', label: 'Quantity rejected' },
+  { value: 'return_quantity', label: 'Quantity returned' },
+  { value: 'quantity_change', label: 'Stock quantity change' },
+  { value: 'return_reason', label: 'Return reason' },
+  { value: 'subcategory', label: 'Product subcategory' },
+  { value: 'brand', label: 'Brand' },
+  { value: 'unit_of_measure', label: 'Unit of measure' },
+  { value: 'customer_type', label: 'Customer type' },
+  { value: 'customer_segment', label: 'Customer loyalty segment' },
+  { value: 'status', label: 'Business status' },
+  { value: 'sales_channel', label: 'Sales / campaign channel' },
+  { value: 'supplier_type', label: 'Supplier type' },
+  { value: 'currency', label: 'Currency' },
+  { value: 'timezone', label: 'Time zone' },
+  { value: 'price_reason', label: 'Price change reason' },
+  { value: 'tax_rate', label: 'Tax rate' },
+  { value: 'tax_amount', label: 'Tax amount' },
+  { value: 'discount_amount', label: 'Discount amount' },
+  { value: 'refund_amount', label: 'Refund amount' },
+  { value: 'reorder_point', label: 'Reorder point' },
+  { value: 'target_stock_days', label: 'Target stock cover days' },
+  { value: 'shelf_life_days', label: 'Shelf life (days)' },
+  { value: 'perishable', label: 'Perishable flag' },
+  { value: 'payment_terms_days', label: 'Payment terms (days)' },
+  { value: 'movement_reference_type', label: 'Movement reference type' },
+  { value: 'reference_id', label: 'Source reference identifier' },
+  { value: 'purchase_total', label: 'Purchase order line total' },
+  { value: 'supplier_sku', label: 'Supplier-specific product code' },
+  { value: 'store_name', label: 'Store / branch name' },
+  { value: 'record_created_date', label: 'Record created / updated date' },
+  { value: 'event_date', label: 'Event / calendar date' },
+  { value: 'reference_date', label: 'External observation / reference date' },
+  { value: 'cluster_id', label: 'Cluster / segment identifier' },
+  { value: 'shipping_cost', label: 'Shipping / delivery cost' },
+  { value: 'row_id', label: 'Unique row / line identifier' },
+  { value: 'first_name', label: 'First name' },
+  { value: 'last_name', label: 'Last name / surname' },
+  { value: 'email', label: 'Email address' },
+  { value: 'phone', label: 'Phone number' },
+  { value: 'address', label: 'Postal address' },
+  { value: 'minimum_order_quantity', label: 'Supplier minimum order quantity' },
+  { value: 'supply_frequency_days', label: 'Supply frequency (days)' },
   { value: 'unknown_retained', label: 'Unknown — retain without using' },
 ];
 
@@ -120,21 +161,21 @@ function fileExtension(name) {
 }
 
 function initialPlan(profile) {
-  const roleCandidate = (profile.role_candidates || [])
-    .filter((candidate) => !['reference', 'ignore'].includes(candidate.role)
-      && candidate.confidence >= 0.55)
-    .sort((a, b) => b.confidence - a.confidence)[0];
+  const roleCandidate = profile.role_candidates?.find(
+    (candidate) => ['sales_history', 'inventory', 'pricing', 'orders', 'sales_line_items', 'products', 'customers', 'suppliers', 'product_supplier', 'transactions', 'holiday_calendar', 'oil_prices', 'store_info', 'promotions', 'purchase_orders', 'purchase_order_items', 'receipts', 'returns', 'stock_movements'].includes(candidate.role)
+      && candidate.confidence >= 0.65
+  );
 
   const mapping = {};
   const used = new Set();
 
   for (const column of profile.columns || []) {
-    const best = [...(column.candidate_meanings || [])]
-      .sort((a, b) => b.confidence - a.confidence)[0];
+    const best = column.candidate_meanings?.[0];
     if (
       !best ||
       !SUPPORTED_FIELD_KEYS.has(best.field) ||
-      best.confidence < 0.55 ||
+      best.confidence < 0.70 ||
+      column.requires_confirmation ||
       used.has(best.field)
     ) {
       continue;
@@ -146,13 +187,9 @@ function initialPlan(profile) {
 
   const column_meanings = {};
   for (const column of profile.columns || []) {
-    const best = [...(column.candidate_meanings || [])]
-      .sort((a, b) => b.confidence - a.confidence)[0];
-    // Preselect the strongest evidence-backed meaning for review, including
-    // moderate-confidence candidates. The UI still flags uncertain columns;
-    // the user can change the selector before confirming the mapping.
+    const best = column.candidate_meanings?.[0];
     column_meanings[column.column_id] = (
-      best && best.confidence >= 0.50
+      best && best.confidence >= 0.70 && !column.requires_confirmation
         ? best.field
         : 'unknown_retained'
     );
@@ -169,14 +206,13 @@ function initialPlan(profile) {
 }
 
 function capabilityTone(state) {
-  if (state === 'Ready') return 'text-low';
-  if (state === 'Supported') return 'muted';
+  if (state === 'Ready' || state === 'Supported') return 'text-low';
   if (state === 'Insufficient data') return 'text-high';
   return 'muted';
 }
 
 export default function UploadPage() {
-  const { markets, setSelectedCity } = useAppData();
+  const { markets, setSelectedCity, uploadWorkflow, setUploadWorkflow, reloadAppData } = useAppData();
   const toast = useToast();
   const navigate = useNavigate();
   const fileInputRef = useRef(null);
@@ -191,12 +227,31 @@ export default function UploadPage() {
   const [fileError, setFileError] = useState('');
   const [pageError, setPageError] = useState('');
   const [busy, setBusy] = useState(false);
-  const [datasetId, setDatasetId] = useState('');
-  const [discovery, setDiscovery] = useState(null);
-  const [plans, setPlans] = useState({});
-  const [relationshipDecisions, setRelationshipDecisions] = useState({});
-  const [confirmation, setConfirmation] = useState(null);
-  const [processing, setProcessing] = useState(null);
+  const [datasetId, setDatasetId] = useState(() => uploadWorkflow?.datasetId || '');
+  const [discovery, setDiscovery] = useState(() => uploadWorkflow?.discovery || null);
+  const [plans, setPlans] = useState(() => uploadWorkflow?.plans || {});
+  const [relationshipDecisions, setRelationshipDecisions] = useState(() => uploadWorkflow?.relationshipDecisions || {});
+  const [confirmation, setConfirmation] = useState(() => uploadWorkflow?.confirmation || null);
+  const [processing, setProcessing] = useState(() => uploadWorkflow?.processing || null);
+
+  useEffect(() => {
+    setUploadWorkflow({
+      datasetId, discovery, plans, relationshipDecisions, confirmation, processing,
+      countryChoice, otherCountryCode, city,
+    });
+  }, [datasetId, discovery, plans, relationshipDecisions, confirmation, processing, countryChoice, otherCountryCode, city, setUploadWorkflow]);
+
+  useEffect(() => {
+    if (!uploadWorkflow) return;
+    if (uploadWorkflow.countryChoice) setCountryChoice(uploadWorkflow.countryChoice);
+    if (uploadWorkflow.otherCountryCode) setOtherCountryCode(uploadWorkflow.otherCountryCode);
+    if (uploadWorkflow.city) {
+      setCity(uploadWorkflow.city);
+      setSelectedCity(uploadWorkflow.city || null);
+    }
+  // Restore location fields once from the persisted workflow.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const countryCode = countryChoice === 'OTHER'
     ? otherCountryCode.trim().toUpperCase()
@@ -301,7 +356,7 @@ export default function UploadPage() {
 
       setDiscovery(result);
       setPlans(nextPlans);
-      setRelationshipDecisions({});
+      setRelationshipDecisions(Object.fromEntries((result.relationships || []).map((_, index) => [index, 'reject'])));
       toast.success(`Inspected ${result.files.length} file${result.files.length === 1 ? '' : 's'}. Review the detected columns below.`);
     } catch (error) {
       setPageError(displayError(error));
@@ -352,16 +407,8 @@ export default function UploadPage() {
     setProcessing(null);
   };
 
-  const relationshipCount = discovery?.relationships?.length || 0;
-  const relationshipsReviewed = Object.keys(relationshipDecisions).length === relationshipCount
-    && (discovery?.relationships || []).every((_, index) => ['approve', 'reject'].includes(relationshipDecisions[index]));
-
   const confirmAndProcess = async () => {
     if (!datasetId || !discovery || busy) return;
-    if (!relationshipsReviewed) {
-      setPageError('Please approve or reject every suggested relationship before processing.');
-      return;
-    }
     setBusy(true);
     setPageError('');
     setConfirmation(null);
@@ -369,10 +416,6 @@ export default function UploadPage() {
 
     try {
       const body = {
-        relationship_decisions: (discovery.relationships || []).map((relationship, candidate_index) => ({
-          candidate_index,
-          decision: relationshipDecisions[candidate_index],
-        })),
         files: discovery.files.map((profile) => {
           const plan = plans[profile.upload_id] || initialPlan(profile);
           return {
@@ -385,6 +428,11 @@ export default function UploadPage() {
             single_location_confirmed: !!plan.single_location_confirmed,
           };
         }),
+        relationship_decisions: (discovery.relationships || []).map((_, candidate_index) => ({
+          candidate_index,
+          decision: relationshipDecisions[candidate_index] || 'reject',
+          reason: relationshipDecisions[candidate_index] === 'approve' ? 'Approved after reviewing the displayed key/value evidence.' : 'Not approved by the business user.',
+        })),
       };
 
       const mapped = await api.confirmDatasetMapping(datasetId, body);
@@ -410,9 +458,37 @@ export default function UploadPage() {
     }
   };
 
-  const canContinueToSalesWorkspace =
-    processing?.status === 'processed' &&
-    discovery?.files?.some((profile) => plans[profile.upload_id]?.role === 'sales_history');
+  const handleContinueToDashboard = async () => {
+    if (processing?.status !== 'processed' || busy) return;
+
+    setBusy(true);
+    setPageError('');
+    try {
+      const response = await api.getMe();
+      const user = response?.user || response;
+      const hasBusinessData =
+        user?.has_business_data === true ||
+        user?.has_ready_upload === true ||
+        user?.has_ready_inventory === true;
+
+      if (!hasBusinessData) {
+        throw new Error(
+          'Processing finished, but the server has not confirmed usable business data yet. Please retry after checking the processing result.'
+        );
+      }
+
+      await reloadAppData();
+      navigate('/', { replace: true });
+    } catch (error) {
+      const message = displayError(error);
+      setPageError(message);
+      toast.error(message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const canContinueToSalesWorkspace = processing?.status === 'processed';
 
   const updateCity = (value) => {
     setCity(value);
@@ -576,7 +652,7 @@ export default function UploadPage() {
               <KpiCard label="Total source rows" value={formatNumber(discovery.total_rows)} />
               <KpiCard label="Possible relationships" value={formatNumber(discovery.relationships?.length || 0)} />
             </div>
-            <p className="small muted">These are suggestions based on column names and values. No files have been joined and no forecasts or recommendations have been generated yet.</p>
+            <p className="small muted">OptiStock profiles every non-empty column, checks suggested meanings against the actual values, and identifies safe relationships. Original files are preserved; nothing is joined or used for forecasts until validation and approval.</p>
 
             <h3 className="subsection-title">Data capabilities detected</h3>
             <div className="grid-2">
@@ -603,9 +679,9 @@ export default function UploadPage() {
               const plan = plans[profile.upload_id] || initialPlan(profile);
               const visibleFields = ROLE_FIELDS[plan.role] || [];
               const usedColumns = new Set(Object.entries(plan.mapping || {}).filter(([, value]) => value).map(([, value]) => value));
-              const needsStore = ['sales_history', 'inventory', 'pricing'].includes(plan.role);
-              const needsProduct = needsStore;
-              const selectedStore = !!plan.mapping?.store_id;
+              const needsStore = ['sales_history', 'inventory', 'pricing', 'orders', 'sales_line_items'].includes(plan.role);
+              const needsProduct = ['sales_history', 'inventory', 'pricing'].includes(plan.role);
+              const selectedStore = !!plan.mapping?.store_id || Object.values(plan.column_meanings || {}).includes('store_id');
               const hasGenericSales = !!plan.mapping?.sales_measure && !plan.mapping?.quantity_sold && !plan.mapping?.revenue;
 
               return (
@@ -629,8 +705,8 @@ export default function UploadPage() {
                   </div>
 
                   <div className="stack-8">
-                    <h3 className="subsection-title">Confirm the meaning of every column in this file</h3>
-                    <p className="small muted">Every source column has its own meaning selector. The model suggestion is shown as evidence; choose a different meaning or leave it as unknown and retained. These choices are saved even for reference files.</p>
+                    <h3 className="subsection-title">Automatic column understanding</h3>
+                    <p className="small muted">Every column is pre-classified when its values provide enough evidence. Review or change only uncertain suggestions; everything else is retained automatically, including unknown columns.</p>
                   </div>
                   <div className="table-wrap">
                     <table className="table table-compact">
@@ -686,7 +762,7 @@ export default function UploadPage() {
                   {needsProduct && (
                     <div className="stack-8">
                       <h3 className="subsection-title">Business fields used by the current processing pipeline</h3>
-                      <p className="small muted">The table above captures a meaning for every column. These additional selections identify only the fields the current sales, inventory or pricing processor can use today.</p>
+                      <p className="small muted">OptiStock pre-fills these fields when the complete column values support a clear meaning. Change only a suggestion that does not match your records; unknown fields remain preserved.</p>
                       <div className="grid-2">
                         {visibleFields.map((field) => {
                           const currentValue = plan.mapping?.[field] || '';
@@ -738,6 +814,21 @@ export default function UploadPage() {
                     </div>
                   )}
 
+                  {plan.role === 'orders' && (
+                    <div style={{ maxWidth: 360 }}>
+                      <SelectField
+                        label="Order date format"
+                        value={plan.date_format || 'auto'}
+                        onChange={(event) => updatePlan(profile.upload_id, { date_format: event.target.value })}
+                        options={[
+                          { value: 'auto', label: 'Automatic (only when unambiguous)' },
+                          { value: 'day_first', label: 'Day first (DD/MM/YYYY)' },
+                          { value: 'month_first', label: 'Month first (MM/DD/YYYY)' },
+                        ]}
+                      />
+                    </div>
+                  )}
+
                   {plan.role === 'inventory' && plan.mapping?.transaction_date && (
                     <div style={{ maxWidth: 360 }}>
                       <SelectField
@@ -760,12 +851,12 @@ export default function UploadPage() {
                         checked={!!plan.single_location_confirmed}
                         onChange={(event) => updatePlan(profile.upload_id, { single_location_confirmed: event.target.checked })}
                       />
-                      <span>This file represents exactly one business location. I confirm that no separate store or branch identifier is present.</span>
+                      <span>This file has no usable branch identifier. Confirm only if every row in this file belongs to one business location.</span>
                     </label>
                   )}
 
                   {needsStore && selectedStore && (
-                    <p className="small muted">Store identifiers must currently be positive whole numbers for the existing inventory database. Text branch codes will be preserved but cannot yet activate stock processing.</p>
+                    <p className="small muted">A store / branch identifier is mapped. Text branch codes are converted to stable internal location IDs while the original source values remain preserved.</p>
                   )}
                 </article>
               );
@@ -775,33 +866,19 @@ export default function UploadPage() {
           {(discovery.relationships || []).length > 0 && (
             <section className="card stack-16" aria-labelledby="relationships-title">
               <h2 id="relationships-title" className="section-title">Possible relationships between files</h2>
-              <p className="small muted">Review every suggestion. Approval records permission for a future relationship-aware workflow; this processing run will not join files automatically.</p>
+              <p className="small muted">These are candidates only. OptiStock will not join the files automatically.</p>
               {discovery.relationships.map((relationship, index) => (
                 <div className="file-chip" key={`${relationship.left_file}-${relationship.right_file}-${index}`}>
-                  <div className="stack-8" style={{ flex: 1 }}>
+                  <div className="stack-4" style={{ flex: 1 }}>
                     <strong>{relationship.left_file} · {relationship.left_column}</strong>
                     <span className="small muted">may match</span>
                     <strong>{relationship.right_file} · {relationship.right_column}</strong>
-                    <span className="small muted">{Math.round((relationship.distinct_value_overlap || 0) * 100)}% distinct-value overlap · left coverage {Math.round((relationship.left_value_coverage || 0) * 100)}% · right coverage {Math.round((relationship.right_value_coverage || 0) * 100)}%</span>
-                    <span className="small muted">{relationship.possible_cardinality || 'Cardinality not determined'} · {relationship.join_type || 'single-key'} · confidence {Math.round((relationship.confidence || 0) * 100)}%</span>
-                    {(relationship.evidence || []).map((item, evidenceIndex) => (
-                      <span className="small muted" key={evidenceIndex}>• {item}</span>
-                    ))}
-                    {relationship.warning && <span className="small text-high">{relationship.warning}</span>}
+                    <span className="small muted">{Math.round((relationship.distinct_value_overlap || 0) * 100)}% distinct-value overlap · {relationship.possible_cardinality || 'cardinality not determined'}</span>
+                    <span className="small muted">{relationship.reason || relationship.evidence || 'Review key values, uniqueness and row coverage before approving.'}</span>
                     <label className="small" htmlFor={`relationship-${index}`}>Your decision</label>
-                    <select
-                      id={`relationship-${index}`}
-                      className="field-input"
-                      value={relationshipDecisions[index] || ''}
-                      onChange={(event) => {
-                        setRelationshipDecisions((current) => ({ ...current, [index]: event.target.value }));
-                        setConfirmation(null);
-                        setProcessing(null);
-                      }}
-                    >
-                      <option value="">Choose approve or reject</option>
-                      <option value="approve">Approve relationship</option>
-                      <option value="reject">Reject relationship</option>
+                    <select id={`relationship-${index}`} className="input" value={relationshipDecisions[index] || 'reject'} onChange={(event) => setRelationshipDecisions((current) => ({ ...current, [index]: event.target.value }))}>
+                      <option value="reject">Reject — do not join these files</option>
+                      <option value="approve">Approve — allow validation and integration</option>
                     </select>
                   </div>
                 </div>
@@ -817,10 +894,7 @@ export default function UploadPage() {
               Confirm and process
             </h2>
             <p className="muted">OptiStock will validate the selected fields and create canonical business data only for supported file types. Reference and unknown files remain preserved and are not silently merged.</p>
-            {relationshipCount > 0 && (
-              <p className="small muted">Relationships reviewed: {Object.values(relationshipDecisions).filter((value) => ['approve', 'reject'].includes(value)).length} / {relationshipCount}</p>
-            )}
-            <button type="button" className="btn btn-primary" onClick={confirmAndProcess} disabled={busy || !relationshipsReviewed}>
+            <button type="button" className="btn btn-primary" onClick={confirmAndProcess} disabled={busy}>
               {busy ? 'Validating and processing...' : 'Confirm mappings and process data'}
             </button>
 
@@ -856,18 +930,24 @@ export default function UploadPage() {
               </div>
             )}
 
-            {processing?.status === 'processed' && !canContinueToSalesWorkspace && (
+            {processing?.status === 'processed' && !processing?.processed_upload_id && (
               <div className="banner banner-warning">
                 <Icon name="info" />
-                <span>Your inventory or pricing data has been processed. The next integration phase will connect inventory-only businesses to the workspace without requiring sales history.</span>
+                <span>Your uploaded business data has been processed. Features requiring sales history, stock movements, cost or supplier delivery records will remain unavailable until those inputs exist.</span>
               </div>
             )}
 
             {canContinueToSalesWorkspace && (
               <div className="row space-between wrap gap-12">
-                <p className="small muted">Your sales history has passed mapping and processing.</p>
-                <button type="button" className="btn btn-primary btn-large" onClick={() => navigate('/')}>
-                  Continue to dashboard <Icon name="right" />
+                <p className="small muted">Your business data has passed mapping, relationship review and processing.</p>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-large"
+                  onClick={handleContinueToDashboard}
+                  disabled={busy}
+                >
+                  {busy ? 'Opening dashboard...' : 'Continue to dashboard'}
+                  {!busy && <Icon name="right" />}
                 </button>
               </div>
             )}

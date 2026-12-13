@@ -10,9 +10,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from api.saas import router as saas_router
-from api.discovery_routes import router as discovery_router
 from src.forecasting.metrics import mae, wape
 from api.business_metrics import router as business_metrics_router
+from api.discovery_routes import router as discovery_router
 
 
 
@@ -40,50 +40,37 @@ app.add_middleware(
 # 2. LOAD DATA
 # ============================================================
 
-FUTURE = pd.read_csv(
-    "data/processed/forecast_future.csv",
-    parse_dates=["date"]
-)
-
-BACKTEST = pd.read_csv(
-    "data/processed/backtest.csv",
-    parse_dates=["date"]
-)
-
-STORES = pd.read_csv("data/sample/stores.csv")
-
-with open("data/processed/metrics.json") as f:
-    METRICS = json.load(f)
-
-HOLIDAYS = pd.read_csv(
-    "data/sample/holidays_events.csv",
-    parse_dates=["date"]
-)
-
-# Convert transferred values safely into True/False.
-transferred = (
-    HOLIDAYS["transferred"]
-    .astype(str)
-    .str.lower()
-    .isin(["true", "1", "yes"])
-)
-
-HOLIDAYS = HOLIDAYS[
-    (HOLIDAYS["locale"] == "National")
-    & (~transferred)
-    & (
-        HOLIDAYS["type"].isin(
-            ["Holiday", "Transfer", "Additional", "Bridge"]
-        )
-    )
-]
-
-GENERATED_AT = datetime.fromtimestamp(
-    os.path.getmtime("data/processed/forecast_future.csv"),
-    tz=timezone.utc
-).isoformat()
-
-MAX_HORIZON = FUTURE["date"].nunique()
+try:
+    FUTURE = pd.read_csv("data/processed/forecast_future.csv", parse_dates=["date"])
+    BACKTEST = pd.read_csv("data/processed/backtest.csv", parse_dates=["date"])
+    STORES = pd.read_csv("data/sample/stores.csv")
+    with open("data/processed/metrics.json", encoding="utf-8") as metrics_file:
+        METRICS = json.load(metrics_file)
+    HOLIDAYS = pd.read_csv("data/sample/holidays_events.csv", parse_dates=["date"])
+    transferred = HOLIDAYS["transferred"].astype(str).str.lower().isin(["true", "1", "yes"])
+    HOLIDAYS = HOLIDAYS[
+        (HOLIDAYS["locale"] == "National")
+        & (~transferred)
+        & (HOLIDAYS["type"].isin(["Holiday", "Transfer", "Additional", "Bridge"]))
+    ]
+    GENERATED_AT = datetime.fromtimestamp(
+        os.path.getmtime("data/processed/forecast_future.csv"), tz=timezone.utc
+    ).isoformat()
+    MAX_HORIZON = FUTURE["date"].nunique()
+    LEGACY_DATA_AVAILABLE = True
+except Exception as legacy_load_error:
+    # The SaaS workspace does not depend on the optional Favorita demo files.
+    # Legacy sample endpoints report unavailable while business-scoped routes
+    # continue to operate from each tenant's uploads.
+    print("Optional legacy sample data unavailable:", repr(legacy_load_error))
+    FUTURE = pd.DataFrame(columns=["date", "store_nbr", "family", "forecast_sales"])
+    BACKTEST = pd.DataFrame(columns=["date", "store_nbr", "family", "actual_sales", "forecast_sales"])
+    STORES = pd.DataFrame(columns=["store_nbr", "city", "state", "type", "cluster"])
+    METRICS = {}
+    HOLIDAYS = pd.DataFrame(columns=["date", "locale", "transferred", "type", "description"])
+    GENERATED_AT = datetime.now(timezone.utc).isoformat()
+    MAX_HORIZON = 0
+    LEGACY_DATA_AVAILABLE = False
 
 
 # ============================================================
@@ -125,6 +112,11 @@ def fail(status, code, message):
             "message": message
         }
     )
+
+
+def require_legacy_data():
+    if not LEGACY_DATA_AVAILABLE:
+        fail(503, "LEGACY_SAMPLE_UNAVAILABLE", "The optional legacy sample dataset is not installed. Use the business-specific workspace endpoints with your own uploaded data.")
 
 
 @app.exception_handler(HTTPException)
@@ -271,7 +263,8 @@ def health():
 
     return {
         "status": "ok",
-        "version": "0.2.0"
+        "version": "0.3.0",
+        "legacy_sample_available": LEGACY_DATA_AVAILABLE
     }
 
 
@@ -282,6 +275,8 @@ def health():
 @app.get("/api/filters")
 def filters():
 
+    if not LEGACY_DATA_AVAILABLE:
+        return {"stores": [], "families": [], "date_min": None, "date_max": None, "source": "legacy_sample_unavailable"}
     stores = []
 
     for _, row in STORES.iterrows():
@@ -321,6 +316,7 @@ def forecast(
     )
 ):
 
+    require_legacy_data()
     family = family.strip().upper()
 
     if horizon_days not in (7, 14, 28):
@@ -451,6 +447,7 @@ def forecast(
 def performance(
     family: str | None = Query(None)
 ):
+    require_legacy_data()
 
     if family is not None:
         family = family.strip().upper()
@@ -544,7 +541,7 @@ def performance(
 
 @app.get("/api/dashboard")
 def dashboard():
-
+    require_legacy_data()
     total_forecast = FUTURE["forecast_sales"].sum()
 
     total_actual = BACKTEST["actual_sales"].sum()
@@ -599,6 +596,7 @@ def dashboard_summary(
     store_nbr: int = Query(...),
     family: str = Query(...)
 ):
+    require_legacy_data()
     family = family.strip().upper()
 
     # Get forecast for the selected store and product family.
@@ -683,7 +681,7 @@ def dashboard_summary(
 
 @app.post("/api/inventory/analyze")
 def analyze_inventory(request: InventoryRequest):
-
+    require_legacy_data()
     results = []
 
     not_found = []
@@ -836,6 +834,7 @@ def dead_stock(
         le=16
     )
 ):
+    require_legacy_data()
 
     results = []
 

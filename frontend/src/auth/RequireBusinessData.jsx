@@ -23,15 +23,18 @@ export default function RequireBusinessData({ children }) {
       .then((response) => {
         if (!active) return;
 
-        const hasUpload =
-          response?.user?.has_ready_upload === true;
+        const user = response?.user || response;
+        const hasBusinessData =
+          user?.has_business_data === true ||
+          user?.has_ready_upload === true ||
+          user?.has_ready_inventory === true;
 
-        setStatus(hasUpload ? 'allow' : 'missing');
+        setStatus(hasBusinessData ? 'allow' : 'missing');
       })
       .catch((error) => {
         if (!active) return;
 
-        console.error('Could not verify business upload:', error);
+        console.error('Could not verify business data:', error);
         setStatus('error');
       });
 

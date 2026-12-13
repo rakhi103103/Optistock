@@ -14,13 +14,16 @@ from api.saas import (
 )
 
 from api.intelligence import (
+    Alert,
     ReorderRecommendation,
     PricingRecommendation,
     get_ready_data,
     get_assumptions,
     get_forecast_for_inventory,
     inventory_risk,
+    create_alert,
 )
+from src.forecasting.business import forecast_business
 
 
 router = APIRouter(prefix="/api")
@@ -174,8 +177,8 @@ def sync_inventory_from_uploaded_data(db, business_id, data):
                 current_stock=safe_float(
                     latest_stock_row["current_stock"]
                 ),
-                unit_cost=0,
-                selling_price=0
+                unit_cost=None,
+                selling_price=None
             )
 
             db.add(item)
@@ -336,6 +339,10 @@ def calculate_dead_stock(data, items):
     """
     if data is None or data.empty or not items:
         return []
+    if "sales_measure" in data.columns:
+        measures = set(data["sales_measure"].dropna().astype(str).str.strip().str.lower().unique())
+        if measures != {"units"}:
+            return []
 
     required = {"date", "sales", "store_nbr", "family"}
     if not required.issubset(data.columns):
@@ -467,6 +474,9 @@ def refresh_reorder_recommendations(
                 old.status = "superseded"
             continue
 
+        minimum_order = safe_float(getattr(item, "minimum_order_quantity", None), 0)
+        if minimum_order > 0:
+            quantity = max(quantity, minimum_order)
         pack = safe_float(getattr(item, "pack_size", None), 0)
         if pack > 0:
             import math
@@ -737,6 +747,31 @@ def get_business_metrics(
         )
 
     # --------------------------------------------------------
+    # Refresh tenant-scoped operational alerts from current evidence.
+    # --------------------------------------------------------
+    active_alert_keys = set()
+    if inventory_available and forecast_available:
+        for item in risk_data["stockout_results"]:
+            key = f"stockout:{item.get('inventory_id')}"
+            active_alert_keys.add(key)
+            severity = "critical" if item.get("inventory_risk") == "high" else "warning"
+            create_alert(
+                db, user.business_id, key, "stockout", severity,
+                "Stockout risk",
+                f"{item.get('family')} at store {item.get('store_nbr')} may not have enough stock for forecast demand during replenishment.",
+                item.get("store_nbr"), item.get("family"),
+            )
+        for item in risk_data["overstock_results"]:
+            key = f"overstock:{item.get('inventory_id')}"
+            active_alert_keys.add(key)
+            create_alert(
+                db, user.business_id, key, "overstock", "warning",
+                "Overstock review",
+                item.get("reason") or f"Review stock coverage for {item.get('family')}.",
+                item.get("store_nbr"), item.get("family"),
+            )
+
+    # --------------------------------------------------------
     # Calculate dead stock.
     # --------------------------------------------------------
 
@@ -748,6 +783,26 @@ def get_business_metrics(
             data,
             items
         )
+
+    for item in dead_stock_results:
+        key = f"dead_stock:{item.get('inventory_id')}"
+        active_alert_keys.add(key)
+        create_alert(
+            db, user.business_id, key, "dead_stock", "warning",
+            "Possible dead stock", item.get("reason") or "Review long-unsold inventory.",
+            item.get("store_nbr"), item.get("family"),
+        )
+
+    # Deactivate alerts whose evidence no longer appears in the latest
+    # calculation. Unrelated alert categories are left untouched.
+    stale_alerts = db.query(Alert).filter(
+        Alert.business_id == user.business_id,
+        Alert.alert_type.in_(["stockout", "overstock", "dead_stock"]),
+        Alert.is_active == 1,
+    ).all()
+    for stale in stale_alerts:
+        if stale.alert_key not in active_alert_keys:
+            stale.is_active = 0
 
     # --------------------------------------------------------
     # Refresh pricing recommendations.
@@ -789,16 +844,19 @@ def get_business_metrics(
         else None
     )
 
+    sales_history_available = upload is not None and data is not None and not data.empty
+    observed_history_days = int(pd.to_datetime(data["date"], errors="coerce").dropna().dt.normalize().nunique()) if data is not None and not data.empty and "date" in data.columns else 0
+    dead_stock_available = inventory_available and unit_sales_available and observed_history_days >= DEAD_STOCK_DAYS_THRESHOLD
     dead_stock_count = (
         len(dead_stock_results)
-        if inventory_available
+        if dead_stock_available
         else None
     )
 
     return {
         "business_id": user.business_id,
-        "upload_id": upload.id,
-        "source": "business_upload",
+        "upload_id": upload.id if upload else None,
+        "source": "business_upload" if upload else "business_inventory",
 
         "kpis": {
             "stockout_risk_items": stockout_count,
@@ -842,7 +900,9 @@ def get_business_metrics(
                 inventory_available and forecast_available
             ),
 
-            "dead_stock_calculation_available": inventory_available
+            "dead_stock_calculation_available": dead_stock_available,
+            "sales_history_available": sales_history_available,
+            "pricing_calculation_available": any(safe_float(item.unit_cost) > 0 and safe_float(item.selling_price) > 0 for item in items)
         },
 
         "thresholds": {
@@ -862,12 +922,55 @@ def get_business_metrics(
         "forecast_error": forecast_error,
 
         "messages": (
-            []
+            (["Inventory is available, but dated unit-sales history is needed for demand forecasts, stockout risk, reorder quantities and dead-stock analysis."] if inventory_available and not sales_history_available else [])
             if inventory_available
-            else [
-                "No inventory records are available. "
-                "The uploaded file must contain current_stock values "
-                "or inventory must be entered manually."
-            ]
+            else ["No inventory records are available. Upload a current-stock file or enter inventory manually."]
         )
+    }
+
+
+# ============================================================
+# BUSINESS-SPECIFIC MODEL PERFORMANCE
+# ============================================================
+
+@router.get("/business/performance")
+def get_business_performance(
+    family: str | None = None,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    upload, data = get_ready_data(db, user)
+    if upload is None or data is None or data.empty:
+        from fastapi import HTTPException
+        raise HTTPException(status_code=422, detail="Model performance is unavailable until this business has validated sales history.")
+    selected = data.copy()
+    if family:
+        selected = selected[selected["family"].astype(str) == str(family)]
+        if selected.empty:
+            from fastapi import HTTPException
+            raise HTTPException(status_code=404, detail="No sales history exists for the selected product family.")
+    try:
+        result = forecast_business(selected, 1)
+    except ValueError as error:
+        from fastapi import HTTPException
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    evaluation = result.get("evaluation", {})
+    return {
+        "source": "business_upload",
+        "upload_id": upload.id,
+        "model": result.get("model"),
+        "summary": {
+            "mae": evaluation.get("mae"),
+            "wape": evaluation.get("wape"),
+            "baseline_mae": evaluation.get("baseline_mae"),
+            "baseline_wape": evaluation.get("baseline_wape"),
+            "improvement_pct": evaluation.get("improvement_pct"),
+            "test_start": evaluation.get("test_start"),
+            "test_end": evaluation.get("test_end"),
+            "history_days": result.get("history_days"),
+            "model_name": result.get("model"),
+        },
+        "series": result.get("evaluation_series", []),
+        "by_family": result.get("by_family", []),
+        "assumptions": result.get("assumptions", []),
     }

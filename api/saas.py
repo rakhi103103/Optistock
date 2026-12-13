@@ -133,10 +133,11 @@ class Inventory(Base):
     store_nbr = Column(Integer, nullable=False)
     family = Column(String(150), nullable=False)
     current_stock = Column(Float, default=0)
-    unit_cost = Column(Float, default=0)
-    selling_price = Column(Float, default=0)
+    unit_cost = Column(Float, nullable=True)
+    selling_price = Column(Float, nullable=True)
     lead_time_days = Column(Integer, nullable=True)
     pack_size = Column(Float, nullable=True)
+    minimum_order_quantity = Column(Float, nullable=True)
     supplier_name = Column(String(150), nullable=True)
     updated_at = Column(DateTime, default=datetime.utcnow)
 
@@ -202,6 +203,10 @@ with engine.begin() as connection:
     if "pack_size" not in inventory_columns:
         connection.exec_driver_sql(
             "ALTER TABLE inventory ADD COLUMN pack_size FLOAT"
+        )
+    if "minimum_order_quantity" not in inventory_columns:
+        connection.exec_driver_sql(
+            "ALTER TABLE inventory ADD COLUMN minimum_order_quantity FLOAT"
         )
     if "supplier_name" not in inventory_columns:
         connection.exec_driver_sql(
@@ -328,7 +333,7 @@ def read_business_data(upload):
         fail(404, "No validated business data found.")
 
     try:
-        return pd.read_csv(upload.mapped_path, dtype={"family": "string"})
+        return pd.read_csv(upload.mapped_path)
     except Exception:
         fail(500, "Could not read business data.")
 
@@ -406,7 +411,7 @@ def read_tabular_file(path):
     extension = Path(path).suffix.lower()
 
     if extension == ".csv":
-        df = pd.read_csv(path, dtype={"family": "string"})
+        df = pd.read_csv(path)
 
     elif extension == ".xlsx":
         df = pd.read_excel(path, engine="openpyxl")
@@ -418,7 +423,7 @@ def read_tabular_file(path):
         df = pd.read_json(path)
 
     elif extension == ".tsv":
-        df = pd.read_csv(path, sep="\t", dtype={"family": "string"})
+        df = pd.read_csv(path, sep="\t")
 
     else:
         raise ValueError(
@@ -482,6 +487,14 @@ COLUMN_ALIASES = {
         "sku",
         "stock_code",
         "description",
+    ],
+
+    "product_category": [
+        "product_category",
+        "category",
+        "product_type",
+        "department",
+        "merchandise_group",
     ],
 
     # Actual quantity sold, not money.
@@ -792,7 +805,7 @@ def sync_inventory_snapshot(db, user, mapped, source_name="uploaded inventory sn
 
     stock_data["store_nbr"] = stock_data["store_nbr"].astype(int)
 
-    for field in ["unit_cost", "current_price", "selling_price", "lead_time_days", "pack_size"]:
+    for field in ["unit_cost", "current_price", "selling_price", "lead_time_days", "pack_size", "minimum_order_quantity"]:
         if field in stock_data.columns:
             stock_data[field] = pd.to_numeric(stock_data[field], errors="coerce")
             invalid_values = stock_data[field].dropna()
@@ -824,8 +837,8 @@ def sync_inventory_snapshot(db, user, mapped, source_name="uploaded inventory sn
                 store_nbr=int(row["store_nbr"]),
                 family=str(row["family"]),
                 current_stock=new_stock,
-                unit_cost=0,
-                selling_price=0
+                unit_cost=None,
+                selling_price=None
             )
             db.add(item)
             delta = new_stock
@@ -850,6 +863,11 @@ def sync_inventory_snapshot(db, user, mapped, source_name="uploaded inventory sn
             if pack <= 0:
                 fail(422, "pack_size must be greater than zero.")
             item.pack_size = pack
+        if "minimum_order_quantity" in stock_data.columns and pd.notna(row.get("minimum_order_quantity")):
+            minimum = float(row["minimum_order_quantity"])
+            if minimum <= 0:
+                fail(422, "minimum_order_quantity must be greater than zero.")
+            item.minimum_order_quantity = minimum
         if "supplier_name" in stock_data.columns and pd.notna(row.get("supplier_name")):
             item.supplier_name = str(row["supplier_name"]).strip()[:150]
 
@@ -882,7 +900,6 @@ def normalize_inventory_upload(path):
         return matches[0] if matches else None
 
     mapping = {
-        "date": source("date"),
         "store_nbr": source("store_nbr"),
         "family": source("family"),
         "current_stock": source("current_stock"),
@@ -1087,6 +1104,10 @@ def me(
     data = user_response(user, business)
     data["has_ready_upload"] = upload is not None
     data["latest_upload_id"] = upload.id if upload else None
+    data["has_ready_inventory"] = db.query(Inventory).filter(
+        Inventory.business_id == user.business_id
+    ).count() > 0
+    data["has_business_data"] = data["has_ready_upload"] or data["has_ready_inventory"]
 
     return {"user": data}
 
@@ -1102,6 +1123,8 @@ def markets():
             {
                 "country_code": "IN",
                 "country_name": "India",
+                "currency_code": "INR",
+                "currency_symbol": "₹",
                 "cities": [
                     "Mumbai", "Thane", "Navi Mumbai", "Pune",
                     "Delhi", "Bengaluru", "Hyderabad", "Chennai",
@@ -1111,6 +1134,8 @@ def markets():
             {
                 "country_code": "CN",
                 "country_name": "China",
+                "currency_code": "CNY",
+                "currency_symbol": "¥",
                 "cities": [
                     "Beijing", "Shanghai", "Guangzhou", "Shenzhen",
                     "Chengdu", "Chongqing", "Hangzhou", "Wuhan",
@@ -1120,6 +1145,8 @@ def markets():
             {
                 "country_code": "JP",
                 "country_name": "Japan",
+                "currency_code": "JPY",
+                "currency_symbol": "¥",
                 "cities": [
                     "Tokyo", "Osaka", "Kyoto", "Yokohama",
                     "Nagoya", "Sapporo", "Fukuoka", "Kobe",
@@ -1129,6 +1156,8 @@ def markets():
             {
                 "country_code": "US",
                 "country_name": "United States",
+                "currency_code": "USD",
+                "currency_symbol": "$",
                 "cities": [
                     "New York", "Los Angeles", "Chicago",
                     "Houston", "San Francisco"
@@ -1137,6 +1166,8 @@ def markets():
             {
                 "country_code": "GB",
                 "country_name": "United Kingdom",
+                "currency_code": "GBP",
+                "currency_symbol": "£",
                 "cities": [
                     "London", "Manchester", "Birmingham", "Liverpool"
                 ]
@@ -1144,6 +1175,8 @@ def markets():
             {
                 "country_code": "CA",
                 "country_name": "Canada",
+                "currency_code": "CAD",
+                "currency_symbol": "$",
                 "cities": [
                     "Toronto", "Vancouver", "Montreal", "Ottawa"
                 ]
@@ -1151,6 +1184,8 @@ def markets():
             {
                 "country_code": "AU",
                 "country_name": "Australia",
+                "currency_code": "AUD",
+                "currency_symbol": "$",
                 "cities": [
                     "Sydney", "Melbourne", "Brisbane", "Perth"
                 ]
@@ -1694,6 +1729,7 @@ def build_mapped_sales_frame(
         "lead_time_days": ["lead_time_days"],
         "pack_size": ["pack_size"],
         "supplier_name": ["supplier_name"],
+        "product_category": ["product_category", "category"],
     }
 
     for target, candidates in optional_mapping.items():
@@ -2145,7 +2181,7 @@ def combine_uploads(
     for item in uploads:
         try:
             source = read_tabular_file(item.original_path)
-            mapped = pd.read_csv(item.mapped_path, dtype={"family": "string"})
+            mapped = pd.read_csv(item.mapped_path)
         except Exception:
             fail(400, f"Could not read {item.file_name}.")
 
@@ -2269,8 +2305,8 @@ def combine_uploads(
                     store_nbr=int(store_nbr),
                     family=str(family),
                     current_stock=float(latest["current_stock"]),
-                    unit_cost=0,
-                    selling_price=0
+                    unit_cost=None,
+                    selling_price=None
                 )
                 db.add(item)
             else:
@@ -2346,6 +2382,30 @@ def process_dataset(
     ]
 
     if not sales_uploads:
+        # Phase 3: integrate normalized order, line-item and product tables only
+        # when the user explicitly approved the corresponding relationships.
+        try:
+            from api.relationship_integration import (
+                integrate_approved_dataset,
+                sync_products_inventory_only,
+            )
+            integrated = integrate_approved_dataset(db, user, batch, uploads)
+            if integrated is not None:
+                return integrated
+            products_only = sync_products_inventory_only(db, user, batch, uploads)
+            if products_only is not None:
+                return products_only
+        except ValueError as integration_error:
+            db.rollback()
+            raise HTTPException(status_code=422, detail=str(integration_error)) from integration_error
+        except HTTPException:
+            db.rollback()
+            raise
+        except Exception as integration_error:
+            db.rollback()
+            print("Approved relationship integration failed:", repr(integration_error))
+            raise HTTPException(status_code=422, detail="Could not safely integrate the approved business relationships. Check the join keys and source data.") from integration_error
+
         support_uploads = [
             upload for upload in uploads
             if upload.file_role in {"inventory", "pricing"}
@@ -2353,8 +2413,6 @@ def process_dataset(
             and upload.mapped_path
             and os.path.exists(upload.mapped_path)
         ]
-        # Create/update inventory records before applying prices to them.
-        support_uploads.sort(key=lambda item: 0 if item.file_role == "inventory" else 1)
         if not support_uploads:
             raise HTTPException(
                 status_code=400,
@@ -2416,7 +2474,7 @@ def process_dataset(
 
     for upload in sales_uploads:
         try:
-            df = pd.read_csv(upload.mapped_path, dtype={"family": "string"})
+            df = pd.read_csv(upload.mapped_path)
         except Exception as exc:
             raise HTTPException(
                 status_code=400,
@@ -2574,7 +2632,8 @@ def process_dataset(
         "unit_cost",
         "lead_time_days",
         "pack_size",
-        "supplier_name"
+        "supplier_name",
+        "product_category"
     ]:
         if column in combined.columns:
             aggregation[column] = "last"
@@ -2675,15 +2734,8 @@ def process_dataset(
             )
             inventory_sync.append({"source": "sales_history", **result})
 
-        supporting_uploads = [
-            item for item in uploads
-            if item.file_role in {"inventory", "pricing"}
-            and item.status == "ready"
-            and item.mapped_path
-        ]
-        supporting_uploads.sort(key=lambda item: 0 if item.file_role == "inventory" else 1)
-        for support_upload in supporting_uploads:
-            if not os.path.exists(support_upload.mapped_path):
+        for support_upload in uploads:
+            if support_upload.file_role not in {"inventory", "pricing"} or not support_upload.mapped_path:
                 continue
             try:
                 if support_upload.file_role == "inventory":
@@ -2718,6 +2770,24 @@ def process_dataset(
             "message": str(inventory_error)
         })
 
+    supplier_sync = None
+    try:
+        # Products/suppliers are independent source tables and must still
+        # populate inventory and supplier workspaces when a direct sales file
+        # is uploaded in the same dataset.
+        from api.relationship_integration import sync_products_inventory_only
+        product_result = sync_products_inventory_only(db, user, batch, uploads)
+        if product_result:
+            inventory_sync.extend(product_result.get("inventory_sync", []))
+            supplier_sync = product_result.get("supplier_sync")
+    except Exception as product_error:
+        db.rollback()
+        inventory_sync.append({
+            "source": "products_and_suppliers",
+            "synced": 0,
+            "message": str(product_error),
+        })
+
     return {
         "status": "processed",
         "dataset_id": dataset_id,
@@ -2731,6 +2801,7 @@ def process_dataset(
             "end": processed["date"].max().strftime("%Y-%m-%d")
         },
         "inventory_sync": inventory_sync,
+        "supplier_sync": supplier_sync,
         "message": (
             "Sales files were combined and validated successfully. "
             "The forecasting model can now use this processed dataset."
@@ -2776,22 +2847,25 @@ def business_dashboard(
     db: Session = Depends(get_db)
 ):
     upload = ready_upload(db, user)
-    df = read_business_data(upload)
-
-    total_sales = float(df["sales"].sum())
-    average_sales = float(df["sales"].mean())
-
+    inventory = db.query(Inventory).filter(
+        Inventory.business_id == user.business_id
+    ).all()
+    df = read_business_data(upload) if upload else pd.DataFrame()
+    has_sales = not df.empty and {"sales", "date", "store_nbr", "family"}.issubset(df.columns)
     return {
         "business_id": user.business_id,
-        "upload_id": upload.id,
-        "source": "business_upload",
-        "total_sales": round(total_sales, 2),
-        "average_daily_record_sales": round(average_sales, 2),
-        "total_rows": len(df),
-        "stores": int(df["store_nbr"].nunique()),
-        "products": int(df["family"].nunique()),
-        "date_min": str(df["date"].min()),
-        "date_max": str(df["date"].max())
+        "upload_id": upload.id if upload else None,
+        "source": "business_upload" if upload else "business_inventory",
+        "sales_available": has_sales,
+        "total_sales": round(float(pd.to_numeric(df["sales"], errors="coerce").fillna(0).sum()), 2) if has_sales else None,
+        "average_daily_record_sales": round(float(pd.to_numeric(df["sales"], errors="coerce").mean()), 2) if has_sales else None,
+        "total_rows": len(df) if has_sales else 0,
+        "stores": int(df["store_nbr"].nunique()) if has_sales else len({item.store_nbr for item in inventory}),
+        "products": int(df["family"].nunique()) if has_sales else len({item.family for item in inventory}),
+        "inventory_items": len(inventory),
+        "date_min": str(pd.to_datetime(df["date"], errors="coerce").min().date()) if has_sales and pd.to_datetime(df["date"], errors="coerce").notna().any() else None,
+        "date_max": str(pd.to_datetime(df["date"], errors="coerce").max().date()) if has_sales and pd.to_datetime(df["date"], errors="coerce").notna().any() else None,
+        "message": None if has_sales else "Inventory workspace is ready. Sales forecasting and demand-based analysis become available after valid dated sales history is uploaded.",
     }
 
 
@@ -2850,36 +2924,72 @@ def business_filters(
 @router.get("/business/forecast")
 def business_forecast(
     horizon: int = 7,
+    store_nbr: int | None = None,
+    family: str | None = None,
     user: User = Depends(current_user),
     db: Session = Depends(get_db)
 ):
     upload = ready_upload(db, user)
+    if not upload:
+        fail(422, "No validated sales history is available. Upload and process sales data before requesting a forecast.")
     df = read_business_data(upload)
-
     support_data = read_supporting_files(db, upload, user)
-
+    measures = set(df["sales_measure"].dropna().astype(str).str.strip().str.lower()) if "sales_measure" in df.columns else set()
+    sales_measure = next(iter(measures)) if len(measures) == 1 else "business_sales"
+    selected_data = df.copy()
+    if store_nbr is not None:
+        selected_data = selected_data[pd.to_numeric(selected_data["store_nbr"], errors="coerce") == int(store_nbr)]
+    if family:
+        selected_data = selected_data[selected_data["family"].astype(str) == str(family)]
+    if selected_data.empty:
+        fail(404, "No validated sales history exists for the selected business, store and product.")
     try:
-        result = forecast_business(df, horizon)
-
+        result = forecast_business(selected_data, horizon)
     except ValueError as error:
         fail(422, str(error))
-
     except Exception as error:
         print("Business ML forecast error:", repr(error))
         fail(500, "The ML forecasting process failed.")
 
-    result["supporting_files"] = {
-        role: {
-            "loaded": data is not None,
-            "rows": len(data) if data is not None else 0,
-        }
-        for role, data in support_data.items()
+    forecast_rows = result.get("forecast", [])
+    if not forecast_rows:
+        fail(404, "No forecast exists for this business, store and product selection.")
+
+    history = selected_data.copy()
+    history["date"] = pd.to_datetime(history["date"], errors="coerce")
+    history["sales"] = pd.to_numeric(history["sales"], errors="coerce")
+    history = history.dropna(subset=["date", "sales"]).groupby("date", as_index=False)["sales"].sum().sort_values("date")
+
+    points = [{
+        "date": row["date"],
+        "forecast_sales": row["predicted_sales"],
+        "baseline_sales": row.get("baseline_sales"),
+        "lower_bound": None,
+        "upper_bound": None,
+    } for row in forecast_rows]
+    evaluation = result.get("evaluation", {})
+    return {
+        **result,
+        "source": "business_upload",
+        "upload_id": upload.id,
+        "store_nbr": store_nbr,
+        "family": family,
+        "horizon_days": horizon,
+        "sales_measure": sales_measure,
+        "model_name": result.get("model", "HistGradientBoostingRegressor"),
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "history": [{"date": row.date.strftime("%Y-%m-%d"), "actual_sales": round(float(row.sales), 2)} for row in history.itertuples(index=False)],
+        "points": points,
+        "metrics": {
+            "mae": evaluation.get("mae"), "wape": evaluation.get("wape"),
+            "baseline_mae": evaluation.get("baseline_mae"), "baseline_wape": evaluation.get("baseline_wape"),
+            "improvement_pct": evaluation.get("improvement_pct"),
+        },
+        "holidays_in_window": [],
+        "confidence_level": None,
+        "low_data_warning": False,
+        "supporting_files": {role: {"loaded": data is not None, "rows": len(data) if data is not None else 0} for role, data in support_data.items()},
     }
-
-    result["source"] = "business_upload"
-    result["upload_id"] = upload.id
-
-    return result
 
 
 # --------------------------------------------------
@@ -2944,8 +3054,8 @@ def save_inventory(
             store_nbr=body.store_nbr,
             family=body.family,
             current_stock=body.current_stock,
-            unit_cost=body.unit_cost or 0,
-            selling_price=body.selling_price or 0,
+            unit_cost=body.unit_cost,
+            selling_price=body.selling_price,
             lead_time_days=body.lead_time_days,
             pack_size=body.pack_size,
             supplier_name=body.supplier_name.strip() if body.supplier_name else None
@@ -2990,6 +3100,7 @@ def list_inventory(
             "selling_price": item.selling_price,
             "lead_time_days": item.lead_time_days,
             "pack_size": item.pack_size,
+            "minimum_order_quantity": item.minimum_order_quantity,
             "supplier_name": item.supplier_name,
             "updated_at": item.updated_at.isoformat() if item.updated_at else None
         }
