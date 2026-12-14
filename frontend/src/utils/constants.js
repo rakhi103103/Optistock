@@ -6,7 +6,7 @@ export const STATUSES = ['pending', 'approved', 'rejected'];
 export const SEVERITIES = ['info', 'warning', 'critical'];
 export const ROLES = ['owner', 'manager', 'viewer'];
 export const SUGGESTED_ACTIONS = ['keep', 'discount', 'bundle', 'stop_reordering', 'review'];
-export const ALERT_TYPES = ['stockout', 'overstock', 'dead_stock', 'price', 'supplier', 'data_quality'];
+export const ALERT_TYPES = ['stockout', 'overstock', 'dead_stock', 'reorder', 'demand_change', 'price', 'supplier', 'data_quality'];
 export const HORIZON_DAYS = [7, 14, 28];
 export const DECISIONS = ['approved', 'rejected'];
 

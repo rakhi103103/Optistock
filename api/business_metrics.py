@@ -19,11 +19,9 @@ from api.intelligence import (
     PricingRecommendation,
     get_ready_data,
     get_assumptions,
-    get_forecast_for_inventory,
     inventory_risk,
     create_alert,
 )
-from src.forecasting.business import forecast_business
 
 
 router = APIRouter(prefix="/api")
@@ -642,290 +640,264 @@ def count_pending_decisions(db, business_id):
 
 
 # ============================================================
-# 7. BUSINESS METRICS ENDPOINT
+# 7. CENTRAL BUSINESS-INTELLIGENCE REFRESH (metrics + alerts)
 # ============================================================
+
+DEMAND_CHANGE_THRESHOLD_PCT = 50
+MAX_ITEM_ALERTS_PER_TYPE = 200
+
+
+def _deactivate_missing(db, business_id, alert_types, active_keys):
+    stale = db.query(Alert).filter(
+        Alert.business_id == business_id,
+        Alert.alert_type.in_(list(alert_types)),
+        Alert.is_active == 1,
+    ).all()
+    for alert in stale:
+        if alert.alert_key not in active_keys:
+            alert.is_active = 0
+
+
+def _demand_change_signals(data, forecast, limit=MAX_ITEM_ALERTS_PER_TYPE):
+    """Series whose next-7-day forecast differs strongly from the last 28 days."""
+    if data is None or data.empty or forecast is None or forecast.empty:
+        return []
+    history = data.copy()
+    history["date"] = pd.to_datetime(history["date"], errors="coerce")
+    history["sales"] = pd.to_numeric(history["sales"], errors="coerce")
+    history["store_nbr"] = pd.to_numeric(history["store_nbr"], errors="coerce")
+    history = history.dropna(subset=["date", "sales", "store_nbr"])
+    last = history["date"].max()
+    recent = history[history["date"] > last - pd.Timedelta(days=28)]
+    recent_avg = recent.groupby(["store_nbr", "family"])["sales"].sum() / 28.0
+    first = forecast["date"].min()
+    next_week = forecast[forecast["date"] < first + pd.Timedelta(days=7)]
+    forecast_avg = next_week.groupby(["store_nbr", "family"])["predicted_sales"].mean()
+    joined = pd.concat([recent_avg.rename("recent"), forecast_avg.rename("forecast")], axis=1).dropna()
+    joined = joined[(joined["recent"] >= 1) | (joined["forecast"] >= 1)]
+    joined = joined[joined["recent"] > 0]
+    joined["change_pct"] = (joined["forecast"] - joined["recent"]) / joined["recent"] * 100
+    joined = joined[joined["change_pct"].abs() >= DEMAND_CHANGE_THRESHOLD_PCT]
+    joined = joined.reindex(joined["change_pct"].abs().sort_values(ascending=False).index).head(limit)
+    return [
+        {"store_nbr": int(store), "family": str(product), "recent": float(row.recent),
+         "forecast": float(row.forecast), "change_pct": float(row.change_pct)}
+        for (store, product), row in joined.iterrows()
+    ]
+
+
+def refresh_business_intelligence(db, user):
+    """Recalculate every inventory signal from this business's own data.
+
+    One forecast run, one inventory horizon and one alert policy feed the
+    Dashboard, Alerts, Inventory Risk, Reorder, Dead Stock and Pricing pages.
+    Alerts are created only when the supporting evidence exists and are
+    deactivated when that evidence disappears.
+    """
+    from api.forecast_service import ForecastUnavailable, get_forecast_run, forecast_frame
+    from api.intelligence import inventory_horizon, index_forecast, unit_sales_available
+
+    upload, data = get_ready_data(db, user)
+    settings = get_assumptions(db, user.business_id)
+    items = get_business_inventory(db, user.business_id)
+    inventory_available = len(items) > 0
+    sales_history_available = upload is not None and data is not None and not data.empty
+    units = unit_sales_available(data)
+    horizon = inventory_horizon(settings)
+
+    forecast = None
+    forecast_error = None
+    run = None
+    if sales_history_available:
+        try:
+            run = get_forecast_run(db, upload)
+            forecast = forecast_frame(run, horizon)
+        except ForecastUnavailable as error:
+            forecast_error = str(error)
+    if sales_history_available and not units:
+        forecast_error = forecast_error or (
+            "Your sales target is revenue. Revenue forecasts are available, but stock-unit calculations "
+            "(stockout, reorder, dead stock) need a quantity-sold column."
+        )
+    forecast_available = forecast is not None and not forecast.empty
+    unit_forecast_available = forecast_available and units
+
+    risk_data = {"stockout_results": [], "overstock_results": [], "high_risk_count": 0,
+                 "medium_risk_count": 0, "low_risk_count": 0, "items_without_forecast": len(items)}
+    if inventory_available and unit_forecast_available:
+        indexed = index_forecast(forecast)
+        risk_data = calculate_inventory_metrics(items, indexed, settings.safety_stock_days, settings.default_lead_time_days)
+        refresh_reorder_recommendations(db, user.business_id, items, indexed, settings)
+
+    observed_history_days = (
+        int(pd.to_datetime(data["date"], errors="coerce").dropna().dt.normalize().nunique())
+        if sales_history_available and "date" in data.columns else 0
+    )
+    dead_stock_available = inventory_available and units and observed_history_days >= DEAD_STOCK_DAYS_THRESHOLD
+    dead_stock_results = calculate_dead_stock(data, items) if dead_stock_available else []
+
+    if inventory_available:
+        refresh_pricing_recommendations(db, user.business_id, items, settings)
+    db.flush()
+
+    # ---------------- alerts ----------------
+    business_id = user.business_id
+    keys = set()
+    labels = {}
+    if sales_history_available and "store_label" in data.columns:
+        for row in data.dropna(subset=["store_label"]).drop_duplicates("store_nbr").itertuples(index=False):
+            labels[int(row.store_nbr)] = str(row.store_label)
+
+    def where(store):
+        return labels.get(int(store), f"store {store}") if store is not None else "the business"
+
+    def alert(key, kind, severity, title, message, store=None, product=None):
+        keys.add(key)
+        create_alert(db, business_id, key, kind, severity, title, message, store, product)
+
+    for item in risk_data["stockout_results"][:MAX_ITEM_ALERTS_PER_TYPE]:
+        cover = item.get("days_of_cover")
+        cover_text = f"{cover:g} days of cover" if cover is not None else "no stock cover"
+        alert(
+            f"stockout:{item.get('inventory_id')}", "stockout",
+            "critical" if item.get("inventory_risk") == "high" else "warning",
+            "Stockout risk",
+            f"{item.get('family')} at {where(item.get('store_nbr'))} has {cover_text} against a "
+            f"{item.get('lead_time_days')}-day lead time plus {settings.safety_stock_days:g} safety day(s).",
+            item.get("store_nbr"), item.get("family"),
+        )
+    for item in risk_data["overstock_results"][:MAX_ITEM_ALERTS_PER_TYPE]:
+        alert(
+            f"overstock:{item.get('inventory_id')}", "overstock", "warning", "Overstock review",
+            item.get("reason") or f"Review stock coverage for {item.get('family')}.",
+            item.get("store_nbr"), item.get("family"),
+        )
+    for item in dead_stock_results[:MAX_ITEM_ALERTS_PER_TYPE]:
+        alert(
+            f"dead_stock:{item.get('inventory_id')}", "dead_stock", "warning", "Possible dead stock",
+            item.get("reason") or "Review long-unsold inventory.", item.get("store_nbr"), item.get("family"),
+        )
+    if unit_forecast_available:
+        for signal in _demand_change_signals(data, forecast):
+            direction = "increase" if signal["change_pct"] > 0 else "drop"
+            alert(
+                f"demand_change:{signal['store_nbr']}:{signal['family']}", "demand_change",
+                "warning" if abs(signal["change_pct"]) >= 100 else "info",
+                f"Unusual demand {direction}",
+                f"{signal['family']} at {where(signal['store_nbr'])}: forecast demand for the next 7 days ({signal['forecast']:.2f}/day) differs by "
+                f"{signal['change_pct']:+.0f}% from the last 28 days ({signal['recent']:.2f}/day).",
+                signal["store_nbr"], signal["family"],
+            )
+
+    pending_pricing = db.query(PricingRecommendation).filter(
+        PricingRecommendation.business_id == business_id,
+        PricingRecommendation.status == "pending",
+    ).all()
+    for rec in pending_pricing[:MAX_ITEM_ALERTS_PER_TYPE]:
+        alert(
+            f"price:{rec.inventory_id}", "price", "info", "Pricing opportunity",
+            f"{rec.family} at {where(rec.store_nbr)} earns {rec.current_margin_pct:.1f}% margin, below the "
+            f"{settings.target_margin_pct:g}% target. Suggested price {rec.recommended_price:g} "
+            f"(current {rec.current_price:g}).",
+            rec.store_nbr, rec.family,
+        )
+
+    pending = count_pending_decisions(db, business_id)
+    if pending["pending_reorders"]:
+        alert(
+            "reorder:pending", "reorder", "warning", "Reorder decisions waiting",
+            f"{pending['pending_reorders']} reorder recommendation(s) are waiting for approval.",
+        )
+
+    if forecast_error and sales_history_available:
+        alert("data_quality:forecast", "data_quality", "warning", "Forecast or stock analysis unavailable", forecast_error)
+    if inventory_available and unit_forecast_available and risk_data.get("items_without_forecast"):
+        alert(
+            "data_quality:inventory_without_sales", "data_quality", "info", "Stock without sales history",
+            f"{risk_data['items_without_forecast']} stocked item(s) have no matching sales history, so their "
+            "demand risk cannot be calculated. Check that product IDs match between files.",
+        )
+    if sales_history_available and not inventory_available:
+        alert(
+            "data_quality:no_inventory", "data_quality", "info", "No current stock uploaded",
+            "Sales history is available, but no current stock snapshot exists. Upload inventory to enable stockout, reorder and dead-stock analysis.",
+        )
+
+    managed_types = ["stockout", "overstock", "dead_stock", "demand_change", "price", "reorder", "data_quality"]
+    _deactivate_missing(db, business_id, managed_types, keys)
+    db.commit()
+
+    return {
+        "upload": upload, "data": data, "settings": settings, "items": items, "run": run,
+        "risk_data": risk_data, "dead_stock_results": dead_stock_results,
+        "inventory_available": inventory_available, "forecast_available": forecast_available,
+        "unit_forecast_available": unit_forecast_available, "sales_history_available": sales_history_available,
+        "dead_stock_available": dead_stock_available, "forecast_error": forecast_error,
+        "pending": count_pending_decisions(db, business_id), "horizon": horizon,
+    }
+
 
 @router.get("/business/metrics")
 def get_business_metrics(
     user: User = Depends(current_user),
     db: Session = Depends(get_db)
 ):
-
-    # Latest validated upload belonging to this business.
-    upload, data = get_ready_data(db, user)
-
-    settings = get_assumptions(
-        db,
-        user.business_id
-    )
-
-    items = get_business_inventory(
-        db,
-        user.business_id
-    )
-
-    inventory_available = len(items) > 0
-
-    forecast = None
-    forecast_error = None
-
-    # --------------------------------------------------------
-    # Generate forecast with the existing ML model.
-    # --------------------------------------------------------
-
-    unit_sales_available = (
-        data is not None
-        and "sales_measure" in data.columns
-        and set(data["sales_measure"].dropna().astype(str).str.strip().str.lower().unique()) == {"units"}
-    )
-
-    if inventory_available and unit_sales_available:
-
-        requested_horizon = max(
-            int(settings.default_lead_time_days or 7),
-            int(settings.forecast_horizon_days or 7),
-            1
-        )
-
-        horizon = min(requested_horizon, 28)
-
-        try:
-
-            forecast = get_forecast_for_inventory(
-                data,
-                horizon
-            )
-
-        except Exception as error:
-
-            forecast_error = str(error)
-
-            print(
-                "Business metrics forecast unavailable:",
-                repr(error)
-            )
-
-    if inventory_available and not unit_sales_available:
-        forecast_error = (
-            "Inventory demand calculations require sales measured in units. "
-            "Revenue forecasts cannot be interpreted as stock quantities."
-        )
-
-    forecast_available = (
-        forecast is not None and not forecast.empty
-    )
-
-    # --------------------------------------------------------
-    # Calculate stockout and overstock risks.
-    # --------------------------------------------------------
-
-    risk_data = {
-        "stockout_results": [],
-        "overstock_results": [],
-        "high_risk_count": 0,
-        "medium_risk_count": 0,
-        "low_risk_count": 0,
-        "items_without_forecast": 0
-    }
-
-    if inventory_available and forecast_available:
-
-        risk_data = calculate_inventory_metrics(
-            items,
-            forecast,
-            settings.safety_stock_days,
-            settings.default_lead_time_days
-        )
-
-        # Refresh pending reorder recommendations.
-        refresh_reorder_recommendations(
-            db,
-            user.business_id,
-            items,
-            forecast,
-            settings
-        )
-
-    # --------------------------------------------------------
-    # Refresh tenant-scoped operational alerts from current evidence.
-    # --------------------------------------------------------
-    active_alert_keys = set()
-    if inventory_available and forecast_available:
-        for item in risk_data["stockout_results"]:
-            key = f"stockout:{item.get('inventory_id')}"
-            active_alert_keys.add(key)
-            severity = "critical" if item.get("inventory_risk") == "high" else "warning"
-            create_alert(
-                db, user.business_id, key, "stockout", severity,
-                "Stockout risk",
-                f"{item.get('family')} at store {item.get('store_nbr')} may not have enough stock for forecast demand during replenishment.",
-                item.get("store_nbr"), item.get("family"),
-            )
-        for item in risk_data["overstock_results"]:
-            key = f"overstock:{item.get('inventory_id')}"
-            active_alert_keys.add(key)
-            create_alert(
-                db, user.business_id, key, "overstock", "warning",
-                "Overstock review",
-                item.get("reason") or f"Review stock coverage for {item.get('family')}.",
-                item.get("store_nbr"), item.get("family"),
-            )
-
-    # --------------------------------------------------------
-    # Calculate dead stock.
-    # --------------------------------------------------------
-
-    dead_stock_results = []
-
-    if inventory_available:
-
-        dead_stock_results = calculate_dead_stock(
-            data,
-            items
-        )
-
-    for item in dead_stock_results:
-        key = f"dead_stock:{item.get('inventory_id')}"
-        active_alert_keys.add(key)
-        create_alert(
-            db, user.business_id, key, "dead_stock", "warning",
-            "Possible dead stock", item.get("reason") or "Review long-unsold inventory.",
-            item.get("store_nbr"), item.get("family"),
-        )
-
-    # Deactivate alerts whose evidence no longer appears in the latest
-    # calculation. Unrelated alert categories are left untouched.
-    stale_alerts = db.query(Alert).filter(
-        Alert.business_id == user.business_id,
-        Alert.alert_type.in_(["stockout", "overstock", "dead_stock"]),
-        Alert.is_active == 1,
-    ).all()
-    for stale in stale_alerts:
-        if stale.alert_key not in active_alert_keys:
-            stale.is_active = 0
-
-    # --------------------------------------------------------
-    # Refresh pricing recommendations.
-    # --------------------------------------------------------
-
-    if inventory_available:
-
-        refresh_pricing_recommendations(
-            db,
-            user.business_id,
-            items,
-            settings
-        )
-
-    db.commit()
-
-    # --------------------------------------------------------
-    # Count pending decisions after refreshing recommendations.
-    # --------------------------------------------------------
-
-    pending = count_pending_decisions(
-        db,
-        user.business_id
-    )
-
-    # --------------------------------------------------------
-    # Dashboard metrics.
-    # --------------------------------------------------------
-
-    stockout_count = (
-        len(risk_data["stockout_results"])
-        if inventory_available and forecast_available
-        else None
-    )
-
-    overstock_count = (
-        len(risk_data["overstock_results"])
-        if inventory_available and forecast_available
-        else None
-    )
-
-    sales_history_available = upload is not None and data is not None and not data.empty
-    observed_history_days = int(pd.to_datetime(data["date"], errors="coerce").dropna().dt.normalize().nunique()) if data is not None and not data.empty and "date" in data.columns else 0
-    dead_stock_available = inventory_available and unit_sales_available and observed_history_days >= DEAD_STOCK_DAYS_THRESHOLD
-    dead_stock_count = (
-        len(dead_stock_results)
-        if dead_stock_available
-        else None
-    )
+    state = refresh_business_intelligence(db, user)
+    items = state["items"]
+    risk_data = state["risk_data"]
+    settings = state["settings"]
+    calc = state["inventory_available"] and state["unit_forecast_available"]
+    run = state["run"] or {}
 
     return {
         "business_id": user.business_id,
-        "upload_id": upload.id if upload else None,
-        "source": "business_upload" if upload else "business_inventory",
-
+        "upload_id": state["upload"].id if state["upload"] else None,
+        "source": "business_upload" if state["upload"] else ("business_inventory" if items else "no_business_data"),
+        "forecast_run_id": run.get("run_id"),
+        "horizon_days": state["horizon"],
         "kpis": {
-            "stockout_risk_items": stockout_count,
-            "overstock_risk_items": overstock_count,
-            "dead_stock_items": dead_stock_count,
-            "pending_decisions": pending["pending_decisions"],
-
-            "high_stockout_risk_items": (
-                risk_data["high_risk_count"]
-                if inventory_available and forecast_available
-                else None
-            ),
-
-            "medium_stockout_risk_items": (
-                risk_data["medium_risk_count"]
-                if inventory_available and forecast_available
-                else None
-            ),
-
-            "low_stock_risk_items": (
-                risk_data["low_risk_count"]
-                if inventory_available and forecast_available
-                else None
-            ),
-
-            "pending_reorders": pending["pending_reorders"],
-            "pending_pricing": pending["pending_pricing"],
-
-            "total_inventory_items": len(items)
+            "stockout_risk_items": len(risk_data["stockout_results"]) if calc else None,
+            "overstock_risk_items": len(risk_data["overstock_results"]) if calc else None,
+            "dead_stock_items": len(state["dead_stock_results"]) if state["dead_stock_available"] else None,
+            "pending_decisions": state["pending"]["pending_decisions"],
+            "high_stockout_risk_items": risk_data["high_risk_count"] if calc else None,
+            "medium_stockout_risk_items": risk_data["medium_risk_count"] if calc else None,
+            "low_stock_risk_items": risk_data["low_risk_count"] if calc else None,
+            "items_without_sales_history": risk_data.get("items_without_forecast") if calc else None,
+            "pending_reorders": state["pending"]["pending_reorders"],
+            "pending_pricing": state["pending"]["pending_pricing"],
+            "total_inventory_items": len(items),
+            "model_wape": (run.get("evaluation") or {}).get("wape"),
+            "baseline_wape": (run.get("evaluation") or {}).get("baseline_wape"),
         },
-
         "availability": {
-            "inventory_available": inventory_available,
-            "forecast_available": forecast_available,
-
-            "stockout_calculation_available": (
-                inventory_available and forecast_available
-            ),
-
-            "overstock_calculation_available": (
-                inventory_available and forecast_available
-            ),
-
-            "dead_stock_calculation_available": dead_stock_available,
-            "sales_history_available": sales_history_available,
-            "pricing_calculation_available": any(safe_float(item.unit_cost) > 0 and safe_float(item.selling_price) > 0 for item in items)
+            "inventory_available": state["inventory_available"],
+            "forecast_available": state["forecast_available"],
+            "stockout_calculation_available": calc,
+            "overstock_calculation_available": calc,
+            "dead_stock_calculation_available": state["dead_stock_available"],
+            "sales_history_available": state["sales_history_available"],
+            "pricing_calculation_available": any(safe_float(item.unit_cost) > 0 and safe_float(item.selling_price) > 0 for item in items),
         },
-
         "thresholds": {
             "overstock_days": OVERSTOCK_DAYS_THRESHOLD,
             "dead_stock_days": DEAD_STOCK_DAYS_THRESHOLD,
             "dead_stock_lookback_days": DEAD_STOCK_LOOKBACK_DAYS,
             "lead_time_days": settings.default_lead_time_days,
-            "safety_stock_days": settings.safety_stock_days
+            "safety_stock_days": settings.safety_stock_days,
         },
-
         "details": {
-            "stockout_risks": risk_data["stockout_results"],
-            "overstock_risks": risk_data["overstock_results"],
-            "dead_stock": dead_stock_results
+            "stockout_risks": risk_data["stockout_results"][:50],
+            "overstock_risks": risk_data["overstock_results"][:50],
+            "dead_stock": state["dead_stock_results"][:50],
         },
-
-        "forecast_error": forecast_error,
-
+        "forecast_error": state["forecast_error"],
         "messages": (
-            (["Inventory is available, but dated unit-sales history is needed for demand forecasts, stockout risk, reorder quantities and dead-stock analysis."] if inventory_available and not sales_history_available else [])
-            if inventory_available
-            else ["No inventory records are available. Upload a current-stock file or enter inventory manually."]
-        )
+            ["No inventory records are available. Upload a current-stock file or enter inventory manually."]
+            if not state["inventory_available"] else
+            (["Inventory is available, but dated unit-sales history is needed for demand forecasts, stockout risk, reorder quantities and dead-stock analysis."]
+             if not state["sales_history_available"] else [])
+        ),
     }
 
 
@@ -936,41 +908,63 @@ def get_business_metrics(
 @router.get("/business/performance")
 def get_business_performance(
     family: str | None = None,
+    store_nbr: int | None = None,
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ):
+    """Latest stored model evaluation for this business (no retraining)."""
+    from fastapi import HTTPException
+    from api.forecast_service import ForecastUnavailable, evaluation_frame, get_forecast_run, metrics_for
+
     upload, data = get_ready_data(db, user)
     if upload is None or data is None or data.empty:
-        from fastapi import HTTPException
         raise HTTPException(status_code=422, detail="Model performance is unavailable until this business has validated sales history.")
-    selected = data.copy()
-    if family:
-        selected = selected[selected["family"].astype(str) == str(family)]
-        if selected.empty:
-            from fastapi import HTTPException
-            raise HTTPException(status_code=404, detail="No sales history exists for the selected product family.")
     try:
-        result = forecast_business(selected, 1)
-    except ValueError as error:
-        from fastapi import HTTPException
+        run = get_forecast_run(db, upload)
+    except ForecastUnavailable as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
-    evaluation = result.get("evaluation", {})
+
+    evaluation = run.get("evaluation", {})
+    selected = evaluation_frame(run, store_nbr, family)
+    if (family or store_nbr is not None) and selected.empty:
+        raise HTTPException(status_code=404, detail="No evaluation data exists for this selection.")
+    summary = metrics_for(selected) if (family or store_nbr is not None) else {
+        "mae": evaluation.get("mae"), "wape": evaluation.get("wape"),
+        "baseline_mae": evaluation.get("baseline_mae"), "baseline_wape": evaluation.get("baseline_wape"),
+        "improvement_pct": evaluation.get("improvement_pct"),
+    }
+    daily = (
+        selected.groupby("date", as_index=False)[["actual_sales", "forecast_sales", "baseline_sales"]].sum()
+        if not selected.empty else pd.DataFrame(columns=["date", "actual_sales", "forecast_sales", "baseline_sales"])
+    )
     return {
         "source": "business_upload",
         "upload_id": upload.id,
-        "model": result.get("model"),
+        "run_id": run.get("run_id"),
+        "generated_at": run.get("generated_at"),
+        "model": run.get("model"),
+        "sales_measure": run.get("sales_measure"),
         "summary": {
-            "mae": evaluation.get("mae"),
-            "wape": evaluation.get("wape"),
-            "baseline_mae": evaluation.get("baseline_mae"),
-            "baseline_wape": evaluation.get("baseline_wape"),
-            "improvement_pct": evaluation.get("improvement_pct"),
+            **summary,
             "test_start": evaluation.get("test_start"),
             "test_end": evaluation.get("test_end"),
-            "history_days": result.get("history_days"),
-            "model_name": result.get("model"),
+            "test_days": evaluation.get("test_days"),
+            "history_days": run.get("history_days"),
+            "training_rows": run.get("training_rows"),
+            "evaluation_rows": run.get("evaluation_rows_count"),
+            "band_coverage_pct": evaluation.get("band_coverage_pct"),
+            "baseline_method": evaluation.get("baseline_method"),
+            "model_name": run.get("model"),
         },
-        "series": result.get("evaluation_series", []),
-        "by_family": result.get("by_family", []),
-        "assumptions": result.get("assumptions", []),
+        "series": [
+            {"date": pd.Timestamp(row.date).strftime("%Y-%m-%d"), "actual_sales": round(float(row.actual_sales), 2),
+             "forecast_sales": round(float(row.forecast_sales), 2), "baseline_sales": round(float(row.baseline_sales), 2)}
+            for row in daily.itertuples(index=False)
+        ],
+        "by_family": sorted(run.get("by_family", []), key=lambda r: (r.get("wape") is None, -(r.get("wape") or 0))),
+        "feature_importance": run.get("feature_importance", []),
+        "features_used": run.get("features_used", []),
+        "data_quality": run.get("data_quality", {}),
+        "assumptions": run.get("assumptions", []),
+        "warnings": [w for w in run.get("warnings", []) if not str(w).startswith("Days ")],
     }

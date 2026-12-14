@@ -30,7 +30,7 @@ export default function FilterBar({ fields = ['store_nbr', 'family'], required =
             {!required && <option value="">All stores</option>}
             {stores.map((s) => (
               <option key={s.store_nbr} value={s.store_nbr}>
-                Store {s.store_nbr}
+                {s.label || `Store ${s.store_nbr}`}
                 {s.city ? ` · ${s.city}` : ''}
               </option>
             ))}

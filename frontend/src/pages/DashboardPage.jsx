@@ -1,6 +1,6 @@
 
 import { Link } from 'react-router-dom';
-import PageHeader from '../components/PageHeader.jsx';
+import PageHeader, { Notice } from '../components/PageHeader.jsx';
 import FilterBar from '../components/FilterBar.jsx';
 import KpiCard from '../components/KpiCard.jsx';
 import ForecastChart from '../components/ForecastChart.jsx';
@@ -9,17 +9,18 @@ import Icon from '../components/Icon.jsx';
 import * as api from '../api/endpoints.js';
 import { useApi } from '../hooks/useApi.js';
 import { useFilters } from '../context/FiltersContext.jsx';
+import { useAppData } from '../context/AppDataContext.jsx';
 import { formatNumber, formatPct, formatUnits } from '../utils/format.js';
 
 export default function DashboardPage() {
-  const { effective } = useFilters();
-  const { store_nbr, family } = effective;
+  // '' means "all": the default dashboard is the whole business.
+  const { filters } = useFilters();
+  const { store_nbr, family } = filters;
 
-  // Existing ML forecast and performance data.
+  // ML forecast (shared trained run) + business summary.
   const result = useApi(
     () => api.getDashboardSummary({ store_nbr, family }),
-    [store_nbr, family],
-    { enabled: store_nbr !== '' && family !== '' }
+    [store_nbr, family]
   );
 
   // New business-specific inventory intelligence.
@@ -31,7 +32,7 @@ export default function DashboardPage() {
 
   // Load alerts after business metrics refresh their current risk signals.
   const alerts = useApi(
-    () => api.getAlerts({ page: 1, page_size: 5 }),
+    () => api.getAlerts({ page: 1, page_size: 5, refresh: false }),
     [metrics.data?.upload_id],
     { enabled: !metrics.loading && !metrics.error }
   );
@@ -43,7 +44,7 @@ export default function DashboardPage() {
         description="Your sales forecasts and business overview."
       />
 
-      <FilterBar fields={['store_nbr', 'family']} required />
+      <FilterBar fields={['store_nbr', 'family']} />
 
       <AsyncContent
         result={result}
@@ -76,7 +77,11 @@ function DashboardBody({
   store_nbr,
   family
 }) {
+  const { storeLabel } = useAppData();
   const k = data.kpis || {};
+  const summary = data.business_summary || {};
+  const unit = data.sales_measure === 'revenue' ? 'revenue' : 'units';
+  const selection = `${storeLabel(store_nbr)} · ${family || 'All products'}`;
   const businessKpis = metrics?.kpis || {};
   const availability = metrics?.availability || {};
 
@@ -117,7 +122,7 @@ function DashboardBody({
 
   const available = (value, formatter) =>
     value === null || value === undefined
-      ? 'Not connected'
+      ? (summary.sales_available ? 'Unavailable' : 'Not connected')
       : formatter(value);
 
   const businessValue = (value, isAvailable) => {
@@ -134,6 +139,8 @@ function DashboardBody({
   return (
     <div className="stack-24">
 
+      {summary.freshness?.is_stale && <Notice tone="warning">{summary.freshness.message}</Notice>}
+
       <section className="kpi-grid" aria-label="Key figures">
 
         <KpiCard
@@ -142,8 +149,8 @@ function DashboardBody({
             k.total_forecast_next_14d,
             (value) => `≈ ${formatUnits(value)}`
           )}
-          sub={`Forecast sales · Store ${store_nbr} · ${family}`}
-          tooltip="Estimated sales from the forecasting model."
+          sub={`Forecast ${unit} · ${selection}`}
+          tooltip="Sum of the HistGradientBoostingRegressor forecast for the next 14 days."
         />
 
         <KpiCard
@@ -186,8 +193,14 @@ function DashboardBody({
         <KpiCard
           label="Forecast error (WAPE)"
           value={available(k.wape_latest, formatPct)}
-          sub="Lower is better"
-          tooltip="Forecast error calculated against historical backtest sales."
+          sub={k.baseline_wape_latest != null ? `Baseline ${formatPct(k.baseline_wape_latest)} · lower is better` : 'Lower is better'}
+          tooltip="Weighted absolute percentage error on the last 16 days, which the model did not see during training."
+        />
+
+        <KpiCard
+          label="Stock on hand"
+          value={summary.inventory_items ? formatUnits(summary.inventory_units) : 'Not connected'}
+          sub={summary.inventory_items ? `${formatNumber(summary.inventory_items)} store-product items` : 'Upload a stock snapshot'}
         />
 
       </section>
@@ -198,7 +211,7 @@ function DashboardBody({
 
           <div className="card-head">
             <h2 className="section-title">
-              Sales and forecast · Store {store_nbr} · {family}
+              Sales and forecast · {selection}
             </h2>
 
             <Link to="/forecast" className="link-btn">
@@ -214,11 +227,14 @@ function DashboardBody({
               showBaseline={false}
             />
           ) : (
-            <EmptyState title="No sales data for this selection" />
+            <EmptyState
+              title={summary.sales_available ? 'Forecast unavailable for this selection' : 'No sales history uploaded yet'}
+              text={data.forecast_error?.message || summary.message || 'Choose another store or product.'}
+            />
           )}
 
           <p className="small muted">
-            Historical sales and forecasts use the authenticated business upload. Inventory, risk and pricing metrics are scoped to this business.
+            Last 60 days of your uploaded sales and the next 14 days forecast by the trained model. All figures come from your business's own data.
           </p>
 
         </section>
@@ -235,7 +251,7 @@ function DashboardBody({
               </Link>
             </div>
 
-            {alertsLoading ? (
+            {alertsLoading || metricsLoading ? (
               <p className="small muted">Refreshing business alerts...</p>
             ) : alerts.length ? (
               <div className="stack-12">
@@ -246,7 +262,7 @@ function DashboardBody({
                       <span className={`badge badge-${alert.severity === 'critical' ? 'high' : alert.severity === 'warning' ? 'medium' : 'low'}`}>{alert.severity || 'info'}</span>
                     </div>
                     <p className="small muted">{alert.message}</p>
-                    {alert.family && <span className="small muted">{alert.family}{alert.store_nbr != null ? ` · Store ${alert.store_nbr}` : ''}</span>}
+                    {alert.family && <span className="small muted">{alert.family}{alert.store_nbr != null ? ` · ${storeLabel(alert.store_nbr)}` : ''}</span>}
                   </div>
                 ))}
               </div>

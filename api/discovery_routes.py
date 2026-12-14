@@ -23,6 +23,7 @@ from api.saas import (
     UPLOAD_DIR,
     current_user,
     get_db,
+    require_writer,
 )
 
 router = APIRouter(prefix="/api", tags=["data-discovery"])
@@ -204,25 +205,10 @@ def _store_series(
             )
         return pd.Series(1, index=next(iter(selected.values())).index, dtype="int64")
 
-    raw = selected["store_id"].astype("string").str.strip()
-    numeric = pd.to_numeric(raw, errors="coerce")
-    nonblank = raw.notna() & raw.ne("")
-    all_numeric = bool((numeric[nonblank].notna()).all()) if nonblank.any() else False
-    if all_numeric and nonblank.all() and (numeric > 0).all() and (numeric % 1 == 0).all():
-        return numeric.astype("int64")
-
-    def stable_code(value: str) -> int:
-        # 31-bit positive key; collision detection below prevents silent aliasing.
-        return int.from_bytes(hashlib.sha256(value.casefold().encode("utf-8")).digest()[:4], "big") % 2_000_000_000 + 1
-
-    labels = raw[nonblank].drop_duplicates().astype(str)
-    codes = {value: stable_code(value) for value in labels}
-    reverse: dict[int, str] = {}
-    for label, code in codes.items():
-        if code in reverse and reverse[code] != label:
-            raise ValueError("Two different store codes produced the same internal key. Please simplify the store identifiers.")
-        reverse[code] = label
-    return raw.map(lambda value: codes.get(str(value)) if pd.notna(value) and str(value).strip() else np.nan).astype("Float64")
+    # One canonical conversion for every module (sales, inventory, suppliers):
+    # numeric IDs keep their value, text codes get the same stable key everywhere.
+    from api.relationship_integration import _canonical_location_ids
+    return _canonical_location_ids(selected["store_id"]).astype("Float64")
 
 
 def _numeric(series: pd.Series, label: str, allow_negative: bool = False) -> pd.Series:
@@ -504,6 +490,7 @@ def discover_uploaded_dataset(
     db: Session = Depends(get_db),
 ):
     """Inspect all original files in one dataset owned by the current business."""
+    require_writer(user, "upload or change business data")
     batch = db.query(DatasetBatch).filter(
         DatasetBatch.id == dataset_id,
         DatasetBatch.business_id == user.business_id,
@@ -563,6 +550,7 @@ def confirm_dataset_discovery(
     db: Session = Depends(get_db),
 ):
     """Validate user-confirmed semantic mappings and stage canonical files."""
+    require_writer(user, "upload or change business data")
     batch = db.query(DatasetBatch).filter(
         DatasetBatch.id == dataset_id,
         DatasetBatch.business_id == user.business_id,

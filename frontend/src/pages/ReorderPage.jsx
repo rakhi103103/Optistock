@@ -26,7 +26,7 @@ export const STATUS_TABS = [
 export default function ReorderPage() {
   const { user } = useAuth();
   const { filters } = useFilters();
-  const { forecast_start } = useAppData();
+  const { forecast_start, storeLabel } = useAppData();
   const [status, setStatus] = useState('pending');
   const [explain, setExplain] = useState(null);
   const canDecide = can(user, 'decide_reorder');
@@ -41,7 +41,7 @@ export default function ReorderPage() {
   const decide = useDecision(api.decideReorder, list);
 
   const columns = [
-    { key: 'store_nbr', label: 'Store', numeric: true },
+    { key: 'store_nbr', label: 'Store', render: (r) => storeLabel(r.store_nbr) },
     { key: 'family', label: 'Product family' },
     {
       key: 'reorder_qty',
@@ -100,7 +100,7 @@ export default function ReorderPage() {
         caption="Reorder recommendations"
         searchPlaceholder="Search recommendations"
         onRowClick={(r) => setExplain({ store_nbr: r.store_nbr, family: r.family, date: forecast_start })}
-        rowLabel={(r) => `Store ${r.store_nbr}, ${r.family}, order ${r.reorder_qty}. Open explanation.`}
+        rowLabel={(r) => `${storeLabel(r.store_nbr)}, ${r.family}, order ${r.reorder_qty}. Open explanation.`}
         emptyTitle={status === 'pending' ? 'Nothing waiting for a decision' : 'No recommendations'}
       />
       <ExplainDrawer target={explain} onClose={() => setExplain(null)} />

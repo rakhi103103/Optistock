@@ -51,10 +51,21 @@ export function AppDataProvider({ children }) {
     if (!data) return null;
     const filters = data.filters || {};
     const assumptions = data.assumptions || DEFAULT_ASSUMPTIONS;
+    const stores = Array.isArray(filters.stores) ? filters.stores : [];
+    const labelByStore = new Map(stores.map((store) => [String(store.store_nbr), store.label || `Store ${store.store_nbr}`]));
+    const storeLabel = (storeNbr) => (
+      storeNbr === '' || storeNbr === null || storeNbr === undefined
+        ? 'All stores'
+        : labelByStore.get(String(storeNbr)) || `Store ${storeNbr}`
+    );
     return {
+      storeLabel,
+      default_store_nbr: filters.default_store_nbr ?? null,
+      default_family: filters.default_family ?? null,
+      data_source: filters.source || null,
       markets: data.markets || [], market: null, selectedCity, setSelectedCity,
       uploadWorkflow, setUploadWorkflow,
-      stores: Array.isArray(filters.stores) ? filters.stores : [],
+      stores,
       families: Array.isArray(filters.families) ? filters.families : [],
       date_min: filters.date_min || null, date_max: filters.date_max || null,
       forecast_start: filters.date_max ? addDays(filters.date_max, 1) : null,

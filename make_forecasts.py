@@ -28,6 +28,7 @@ feat = add_calendar_features(full)
 feat = add_history_features(feat)
 feat = add_holiday_flag(feat, "data/sample/holidays_events.csv")
 feat["family_code"] = feat["family"].astype("category").cat.codes
+feat["store_code"] = feat["store_nbr"].astype("category").cat.codes
 known = feat[feat["date"] <= last_date]
 fut = feat[feat["date"] > last_date].copy()
 print("known rows:", len(known), "future rows:", len(fut))

@@ -11,6 +11,14 @@ import { useAppData } from '../context/AppDataContext.jsx';
 import { formatDate, formatShortDate, formatNumber, formatPct, formatUnits, isNil } from '../utils/format.js';
 import { token } from '../utils/tokens.js';
 
+const FEATURE_NAMES = {
+  lag_21: 'Sales 3 weeks earlier', lag_28: 'Sales 4 weeks earlier', roll_mean_28: '28-day average (16+ days ago)',
+  roll_mean_7: '7-day average (16+ days ago)', dow_mean_4w: 'Same-weekday average', lag_364: 'Same day last year',
+  weekday: 'Day of week', month: 'Month', day_of_month: 'Day of month', store_code: 'Store', family_code: 'Product',
+  onpromotion: 'Promotion', current_price: 'Selling price', price_ratio: 'Price vs usual price', unit_cost: 'Unit cost',
+  pack_size: 'Pack size', product_category_code: 'Category', is_national_holiday: 'Holiday',
+};
+
 export default function PerformancePage() {
   const { families } = useAppData();
   const [family, setFamily] = useState('');
@@ -44,14 +52,16 @@ function PerformanceBody({ data }) {
   const series = Array.isArray(data.series) ? data.series : [];
   const byFamily = (Array.isArray(data.by_family) ? data.by_family : []).filter((f) => !isNil(f.wape)).sort((a, b) => b.wape - a.wape);
   const better = !isNil(s.improvement_pct) && s.improvement_pct > 0;
+  const importance = Array.isArray(data.feature_importance) ? data.feature_importance : [];
+  const q = data.data_quality || {};
   const c = { actual: token('--color-primary'), forecast: token('--color-forecast'), baseline: token('--color-baseline'), grid: token('--color-border'), high: token('--color-high'), medium: token('--color-medium') };
 
   return (
     <div className="stack-24">
       <section className="kpi-grid" aria-label="Accuracy summary">
-        <KpiCard label="Model MAE" value={formatNumber(s.mae, 1)} sub="units off per day" />
+        <KpiCard label="Model MAE" value={formatNumber(s.mae, 2)} sub="per product, store and day" />
         <KpiCard label="Model WAPE" value={formatPct(s.wape)} sub="error as % of sales" />
-        <KpiCard label="Baseline MAE" value={formatNumber(s.baseline_mae, 1)} sub="simple rule" />
+        <KpiCard label="Baseline MAE" value={formatNumber(s.baseline_mae, 2)} sub="28-day average rule" />
         <KpiCard label="Baseline WAPE" value={formatPct(s.baseline_wape)} sub="simple rule" />
         <KpiCard
           label="Improvement"
@@ -110,6 +120,45 @@ function PerformanceBody({ data }) {
           </figcaption>
         </figure>
       </section>
+
+      <div className="grid-2-1">
+        <section className="card">
+          <h2 className="section-title">Which inputs matter most (held-out test)</h2>
+          {importance.length === 0 ? (
+            <p className="muted">Feature importance is not available for this run.</p>
+          ) : (
+            <div className="table-wrap">
+              <table className="table">
+                <caption className="sr-only">Permutation importance of model inputs</caption>
+                <thead>
+                  <tr><th scope="col">Input</th><th scope="col" className="num">Error increase when shuffled</th></tr>
+                </thead>
+                <tbody>
+                  {importance.slice(0, 10).map((f) => (
+                    <tr key={f.feature}>
+                      <td>{FEATURE_NAMES[f.feature] || f.feature}</td>
+                      <td className="num">{formatNumber(f.importance, 3)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          <p className="small muted">Permutation importance: how much the test MAE grows when one input is randomly shuffled. Inputs used: {(data.features_used || []).length}.</p>
+        </section>
+        <section className="card">
+          <h2 className="section-title">Data used for this model</h2>
+          <ul className="stack-4 small">
+            <li>History: {formatDate(q.history_start)} – {formatDate(q.history_end)} ({formatNumber(q.calendar_days)} days)</li>
+            <li>{formatNumber(q.stores)} store(s) · {formatNumber(q.products)} product(s) · {formatNumber(q.series)} series</li>
+            <li>Training rows: {formatNumber(s.training_rows)} · test rows: {formatNumber(s.evaluation_rows)}</li>
+            <li>Zero-sales days filled: {formatNumber(q.zero_filled_days)}</li>
+            {!isNil(s.band_coverage_pct) && <li>Forecast band captured {formatPct(s.band_coverage_pct)} of test-day actuals</li>}
+            <li>Measure: {data.sales_measure === 'revenue' ? 'revenue' : 'units sold'}</li>
+          </ul>
+          {(data.warnings || []).length > 0 && <p className="small muted">{data.warnings.join(' ')}</p>}
+        </section>
+      </div>
 
       {byFamily.length > 0 && (
         <section className="card">

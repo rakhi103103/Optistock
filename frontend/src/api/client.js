@@ -43,77 +43,13 @@ export function setUnauthorizedHandler(fn) {
 const PUBLIC_PATHS = new Set([
   '/auth/login',
   '/auth/register',
+  '/auth/accept-invite',
   '/health',
   '/markets',
 ]);
 
-// Every endpoint currently implemented by FastAPI.
-const REAL_API_PATHS = new Set([
-  // Public and authentication
-  '/health',
-  '/markets',
-  '/auth/register',
-  '/auth/login',
-  '/auth/logout',
-  '/auth/me',
-
-  // Uploads
-  // Uploads
-  // Uploads
-  '/upload',
-  '/upload/folder',
-  '/upload/mapping',
-  '/upload/combine',
-  '/uploads',
-  // Legacy Favorita demo endpoints
-  '/filters',
-  '/forecast',
-  '/performance',
-  '/dashboard/summary',
-  '/inventory/analyze',
-  '/inventory/dead-stock',
-
-  // Business-specific endpoints
-  '/business/dashboard',
-  '/business/filters',
-  '/business/metrics',
-  '/business/performance',
-  '/business/forecast',
-  '/business/inventory',
-  '/business/stock-movement',
-  '/business/stock-movements',
-
-  // Inventory intelligence
-  '/inventory/risk',
-  '/reorder/recommendations',
-  '/dead-stock',
-
-  // Pricing
-  '/pricing/recommendations',
-
-  // Alerts
-  '/alerts',
-
-  // Other intelligence
-  '/what-if',
-  '/suppliers',
-  '/explain',
-  '/assumptions',
-  '/users',
-  '/users/invite',
-  '/calendar',
-]);
-
-function isRealApiPath(path) {
-  if (REAL_API_PATHS.has(path)) return true;
-
-  return (
-    /^\/upload\/dataset\/[^/]+(?:\/discover|\/confirm|\/map|\/process)?$/.test(path) ||
-    /^\/reorder\/[^/]+\/decision$/.test(path) ||
-    /^\/pricing\/[^/]+\/decision$/.test(path) ||
-    /^\/alerts\/[^/]+\/read$/.test(path) ||
-    /^\/users\/[^/]+$/.test(path)
-  );
+function isPublicPath(path) {
+  return PUBLIC_PATHS.has(path) || /^\/auth\/invitation\/[^/]+$/.test(path);
 }
 
 export class ApiError extends Error {
@@ -146,6 +82,8 @@ function toApiError(status, data) {
 
   if (typeof body.message === 'string') {
     message = body.message;
+  } else if (body.detail && typeof body.detail === 'object' && typeof body.detail.message === 'string') {
+    message = body.detail.message;
   } else if (typeof body.detail === 'string') {
     message = body.detail;
   } else if (Array.isArray(body.detail)) {
@@ -189,7 +127,7 @@ function parseJson(text) {
 }
 
 function authHeader(path) {
-  return accessToken && !PUBLIC_PATHS.has(path)
+  return accessToken && !isPublicPath(path)
     ? { Authorization: `Bearer ${accessToken}` }
     : {};
 }
@@ -271,7 +209,13 @@ function xhrUpload({ method, path, formData, onUploadProgress }) {
 
     xhr.onerror = () => resolve({
       status: 0,
-      data: null
+      data: { message: 'Unable to reach the server. Check your connection and the API address.' }
+    });
+
+    xhr.timeout = 15 * 60 * 1000;
+    xhr.ontimeout = () => resolve({
+      status: 0,
+      data: { message: 'The upload took too long and was stopped. Try fewer or smaller files.' }
     });
 
     xhr.send(formData);
@@ -287,7 +231,8 @@ export async function request(method, path, options = {}) {
     timeoutMs
   } = options;
 
-  const useRealApi = !USE_MOCK && isRealApiPath(path);
+  // When mock mode is off every request goes to the real backend.
+  const useRealApi = !USE_MOCK;
 
   let result;
 
@@ -301,7 +246,7 @@ export async function request(method, path, options = {}) {
       body,
       formData,
       onUploadProgress,
-      token: PUBLIC_PATHS.has(path) ? null : accessToken,
+      token: isPublicPath(path) ? null : accessToken,
     });
 
   } else if (formData) {
@@ -332,7 +277,7 @@ export async function request(method, path, options = {}) {
 
   if (
     status === 401 &&
-    !PUBLIC_PATHS.has(path) &&
+    !isPublicPath(path) &&
     unauthorizedHandler
   ) {
     unauthorizedHandler();

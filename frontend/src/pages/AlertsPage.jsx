@@ -15,6 +15,7 @@ import { roleAllowed } from '../utils/roles.js';
 import { ROUTE_ROLES } from '../navigation.js';
 import { formatDateTime, humanize, formatNumber } from '../utils/format.js';
 import { SEVERITIES } from '../utils/constants.js';
+import { useAppData } from '../context/AppDataContext.jsx';
 
 // Where each alert type leads.
 const TARGET_BY_TYPE = {
@@ -22,12 +23,15 @@ const TARGET_BY_TYPE = {
   overstock: '/inventory',
   dead_stock: '/dead-stock',
   price: '/pricing',
+  reorder: '/reorder',
+  demand_change: '/forecast',
   supplier: '/suppliers',
   data_quality: '/upload',
 };
 
 export default function AlertsPage() {
   const { user } = useAuth();
+  const { storeLabel } = useAppData();
   const { setFilters } = useFilters();
   const toast = useToast();
   const navigate = useNavigate();
@@ -99,7 +103,7 @@ export default function AlertsPage() {
                     <span className="alert-meta small muted">
                       <SeverityBadge severity={a.severity} />
                       <span>{humanize(a.type)}</span>
-                      {a.store_nbr != null && <span>Store {a.store_nbr}</span>}
+                      {a.store_nbr != null && <span>{storeLabel(a.store_nbr)}</span>}
                       {a.family && <span>{a.family}</span>}
                       <span>{formatDateTime(a.created_at)}</span>
                     </span>

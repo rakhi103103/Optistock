@@ -1,5 +1,8 @@
 
 import { request } from './client.js';
+import { MODEL_REQUEST_TIMEOUT_MS } from '../config.js';
+
+const MODEL = { timeoutMs: MODEL_REQUEST_TIMEOUT_MS };
 
 const id = (v) => encodeURIComponent(String(v));
 
@@ -9,6 +12,8 @@ export const login = (body) => request('POST', '/auth/login', { body });
 export const logout = () => request('POST', '/auth/logout');
 export const getMe = () => request('GET', '/auth/me');
 export const getHealth = () => request('GET', '/health');
+export const getInvitation = (token) => request('GET', `/auth/invitation/${encodeURIComponent(String(token))}`);
+export const acceptInvite = (body) => request('POST', '/auth/accept-invite', { body });
 
 // Markets, filters, calendar
 export const getMarkets = () => request('GET', '/markets');
@@ -48,7 +53,7 @@ export const mapDatasetFiles = (datasetId) =>
   request('POST', `/upload/dataset/${id(datasetId)}/map`, { timeoutMs: 120000 });
 
 export const processDataset = (datasetId) =>
-  request('POST', `/upload/dataset/${id(datasetId)}/process`, { timeoutMs: 120000 });
+  request('POST', `/upload/dataset/${id(datasetId)}/process`, { timeoutMs: 600000 });
 
 export const confirmMapping = (body) => request('POST', '/upload/mapping', { body });
 export const confirmDatasetMapping = (datasetId, body) =>
@@ -63,50 +68,56 @@ export const confirmDatasetMapping = (datasetId, body) =>
 export const combineUploads = (upload_ids) => request('POST', '/upload/combine', { body: { upload_ids } });
 
 // Data
+// The dashboard chart shows the selected store/product, or the whole business
+// when no selection exists. Both use the same trained forecast run.
 export async function getDashboardSummary(query = {}) {
   const dashboard = await request('GET', '/business/dashboard');
   let forecast = null;
-  if (dashboard?.sales_available && query.store_nbr !== '' && query.family) {
+  let forecastError = null;
+  if (dashboard?.sales_available) {
     try {
-      forecast = await request('GET', '/business/forecast', { query: {
-        horizon: 14, store_nbr: query.store_nbr, family: query.family,
+      forecast = await request('GET', '/business/forecast', { ...MODEL, query: {
+        horizon: 14,
+        ...(query.store_nbr !== '' && query.store_nbr != null ? { store_nbr: query.store_nbr } : {}),
+        ...(query.family ? { family: query.family } : {}),
       }});
-    } catch { forecast = null; }
+    } catch (error) { forecast = null; forecastError = error; }
   }
   const points = [
-    ...(forecast?.history || []).map((p) => ({ date: p.date, actual_sales: p.actual_sales, forecast_sales: null })),
+    ...(forecast?.history || []).slice(-60).map((p) => ({ date: p.date, actual_sales: p.actual_sales, forecast_sales: null })),
     ...(forecast?.points || []).map((p) => ({ date: p.date, actual_sales: null, forecast_sales: p.forecast_sales, lower_bound: p.lower_bound, upper_bound: p.upper_bound })),
   ];
-  const totalForecast = (forecast?.points || []).reduce((sum, p) => sum + (Number(p.forecast_sales) || 0), 0);
   return {
     source: dashboard?.source || 'business_upload',
     kpis: {
-      total_forecast_next_14d: forecast ? totalForecast : null,
+      total_forecast_next_14d: forecast ? forecast.total_forecast : null,
       wape_latest: forecast?.metrics?.wape ?? null,
       baseline_wape_latest: forecast?.metrics?.baseline_wape ?? null,
       total_sales: dashboard?.total_sales ?? null,
     },
+    sales_measure: forecast?.sales_measure || dashboard?.sales_measure || 'units',
     forecast_series: points,
+    forecast_error: forecastError,
     business_summary: dashboard,
   };
 }
-export const getForecast = (query = {}) => request('GET', '/business/forecast', { query: {
+export const getForecast = (query = {}) => request('GET', '/business/forecast', { ...MODEL, query: {
   horizon: query.horizon_days || query.horizon || 14,
   ...(query.store_nbr !== '' && query.store_nbr != null ? { store_nbr: query.store_nbr } : {}),
   ...(query.family ? { family: query.family } : {}),
 }});
-export const getInventoryRisk = (query) => request('GET', '/inventory/risk', { query });
-export const getReorderRecommendations = (query) => request('GET', '/reorder/recommendations', { query });
+export const getInventoryRisk = (query) => request('GET', '/inventory/risk', { ...MODEL, query });
+export const getReorderRecommendations = (query) => request('GET', '/reorder/recommendations', { ...MODEL, query });
 export const decideReorder = (recommendation_id, body) => request('POST', `/reorder/${id(recommendation_id)}/decision`, { body });
 export const getPricingRecommendations = (query) => request('GET', '/pricing/recommendations', { query });
 export const decidePricing = (recommendation_id, body) => request('POST', `/pricing/${id(recommendation_id)}/decision`, { body });
-export const getDeadStock = (query) => request('GET', '/dead-stock', { query });
-export const runWhatIf = (body) => request('POST', '/what-if', { body });
+export const getDeadStock = (query) => request('GET', '/dead-stock', { ...MODEL, query });
+export const runWhatIf = (body) => request('POST', '/what-if', { ...MODEL, body });
 export const getSuppliers = (query) => request('GET', '/suppliers', { query });
-export const getPerformance = (query) => request('GET', '/business/performance', { query });
-export const getAlerts = (query) => request('GET', '/alerts', { query });
+export const getPerformance = (query) => request('GET', '/business/performance', { ...MODEL, query });
+export const getAlerts = (query) => request('GET', '/alerts', { ...MODEL, query });
 export const markAlertRead = (alert_id) => request('POST', `/alerts/${id(alert_id)}/read`);
-export const getExplain = (query) => request('GET', '/explain', { query });
+export const getExplain = (query) => request('GET', '/explain', { ...MODEL, query });
 export const getAssumptions = () => request('GET', '/assumptions');
 export const updateAssumptions = (body) => request('PUT', '/assumptions', { body });
 
@@ -117,9 +128,9 @@ export const updateUser = (user_id, body) => request('PATCH', `/users/${id(user_
 
 // Business-specific data
 export const getBusinessDashboard = () => request('GET', '/business/dashboard');
-export const getBusinessMetrics = () => request('GET', '/business/metrics');
+export const getBusinessMetrics = () => request('GET', '/business/metrics', MODEL);
 export const getBusinessForecast = (horizon = 7, store_nbr, family) =>
-  request('GET', '/business/forecast', { query: { horizon, ...(store_nbr !== '' && store_nbr != null ? { store_nbr } : {}), ...(family ? { family } : {}) } });
+  request('GET', '/business/forecast', { ...MODEL, query: { horizon, ...(store_nbr !== '' && store_nbr != null ? { store_nbr } : {}), ...(family ? { family } : {}) } });
 export const getUploads = () => request('GET', '/uploads');
 
 // Inventory

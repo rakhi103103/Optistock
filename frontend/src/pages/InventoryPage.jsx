@@ -32,7 +32,7 @@ function ScoreCell({ value }) {
 
 export default function InventoryPage() {
   const { filters } = useFilters();
-  const { forecast_start } = useAppData();
+  const { forecast_start, storeLabel } = useAppData();
   const [tab, setTab] = useState('all');
   const [riskLevel, setRiskLevel] = useState('');
   const [explain, setExplain] = useState(null);
@@ -51,7 +51,7 @@ export default function InventoryPage() {
   };
 
   const columns = [
-    { key: 'store_nbr', label: 'Store', numeric: true },
+    { key: 'store_nbr', label: 'Store', render: (r) => storeLabel(r.store_nbr) },
     { key: 'family', label: 'Product family' },
     { key: 'current_stock', label: 'Stock', numeric: true, render: (r) => formatUnits(r.current_stock) },
     { key: 'avg_daily_forecast', label: 'Daily forecast', numeric: true, render: (r) => formatUnits(r.avg_daily_forecast) },
@@ -100,7 +100,7 @@ export default function InventoryPage() {
         caption="Inventory risk by store and product family"
         searchPlaceholder="Search families or stores"
         onRowClick={(r) => setExplain({ store_nbr: r.store_nbr, family: r.family, date: forecast_start })}
-        rowLabel={(r) => `Store ${r.store_nbr}, ${r.family}, ${r.risk_level || 'unknown'} risk. Open explanation.`}
+        rowLabel={(r) => `${storeLabel(r.store_nbr)}, ${r.family}, ${r.risk_level || 'unknown'} risk. Open explanation.`}
       />
       <ExplainDrawer target={explain} onClose={() => setExplain(null)} />
     </>

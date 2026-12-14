@@ -23,6 +23,17 @@ export default function UsersPage() {
   const [formError, setFormError] = useState(null);
   const [busy, setBusy] = useState(false);
   const [rowBusy, setRowBusy] = useState(null);
+  const [lastInvite, setLastInvite] = useState(null);
+  const pendingInvites = Array.isArray(list.data?.pending_invitations) ? list.data.pending_invitations : [];
+  const inviteLink = (token) => `${window.location.origin}/accept-invite?token=${encodeURIComponent(token)}`;
+  const copyLink = async (token) => {
+    try {
+      await navigator.clipboard.writeText(inviteLink(token));
+      toast.success('Invitation link copied.');
+    } catch {
+      toast.error('Copy failed. Select the link and copy it manually.');
+    }
+  };
 
   const submitInvite = async (e) => {
     e.preventDefault();
@@ -36,8 +47,9 @@ export default function UsersPage() {
     if (Object.keys(errs).length) return;
     setBusy(true);
     try {
-      await api.inviteUser({ email: invite.email.trim(), role: invite.role });
-      toast.success(`Invitation sent to ${invite.email.trim()}.`);
+      const created = await api.inviteUser({ email: invite.email.trim(), role: invite.role });
+      setLastInvite(created);
+      toast.success(`Invitation created for ${invite.email.trim()}. Share the link below.`);
       setInvite({ email: '', role: 'viewer' });
       list.reload();
     } catch (err) {
@@ -52,7 +64,7 @@ export default function UsersPage() {
     setRowBusy(row.user_id);
     try {
       const updated = await api.updateUser(row.user_id, body);
-      list.updateItem((u) => u.user_id === row.user_id, updated || body);
+      list.updateItem((u) => u.user_id === row.user_id, updated && updated.user_id ? updated : body);
       toast.success('User updated.');
     } catch (err) {
       if (!(err instanceof ApiError && err.status === 401)) toast.error(err instanceof ApiError && err.status === 409 && err.message ? err.message : errorMessage(err));
@@ -125,6 +137,28 @@ export default function UsersPage() {
           </button>
         </div>
       </form>
+      {lastInvite?.invitation_token && (
+        <div className="banner banner-info" role="status">
+          <span>
+            OptiStock does not send email. Share this link with <strong>{lastInvite.email}</strong>:{' '}
+            <code className="break-all">{inviteLink(lastInvite.invitation_token)}</code>{' '}
+            <button type="button" className="btn btn-small btn-secondary" onClick={() => copyLink(lastInvite.invitation_token)}>Copy link</button>
+          </span>
+        </div>
+      )}
+      {pendingInvites.length > 0 && (
+        <section className="card">
+          <h2 className="section-title">Pending invitations</h2>
+          <ul className="stack-8">
+            {pendingInvites.map((inv) => (
+              <li key={inv.id} className="row space-between wrap gap-8">
+                <span>{inv.email} · <RoleBadge role={inv.role} /> · {formatDateTime(inv.created_at)}</span>
+                <button type="button" className="btn btn-small btn-secondary" onClick={() => copyLink(inv.invitation_token)}>Copy invite link</button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
       <DataTable list={list} columns={columns} rowKey={(r) => r.user_id} caption="Users in your business" searchPlaceholder="Search users" />
     </>
   );

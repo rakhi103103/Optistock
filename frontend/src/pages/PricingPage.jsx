@@ -19,16 +19,16 @@ import { STATUS_TABS } from './ReorderPage.jsx';
 export default function PricingPage() {
   const { user } = useAuth();
   const { filters } = useFilters();
-  const { currency_symbol } = useAppData();
+  const { currency_symbol, storeLabel } = useAppData();
   const [status, setStatus] = useState('pending');
   const canDecide = can(user, 'decide_pricing');
 
-  const list = useList(api.getPricingRecommendations, { store_nbr: filters.store_nbr, family: filters.family, status }, { sort_by: 'expected_demand_change_pct', sort_dir: 'desc' });
+  const list = useList(api.getPricingRecommendations, { store_nbr: filters.store_nbr, family: filters.family, status }, { sort_by: 'current_margin_pct', sort_dir: 'asc' });
   const decide = useDecision(api.decidePricing, list);
   const money = (v) => formatMoney(v, currency_symbol);
 
   const columns = [
-    { key: 'store_nbr', label: 'Store', numeric: true },
+    { key: 'store_nbr', label: 'Store', render: (r) => storeLabel(r.store_nbr) },
     { key: 'family', label: 'Product family' },
     { key: 'current_price', label: 'Current', numeric: true, render: (r) => money(r.current_price) },
     {
@@ -81,7 +81,7 @@ export default function PricingPage() {
         description={canDecide ? 'Suggested prices inside your cost and margin limits. A recommended price is never below cost.' : 'Suggested prices inside your cost and margin limits. Only the account owner can approve prices.'}
       />
       <Notice tone="info">
-        Expected demand changes use an <strong>assumed price sensitivity</strong> unless a row says it was measured from your data. Treat them as estimates.
+        Prices are calculated from your <strong>actual unit cost</strong>, target margin and maximum price change (Settings). Demand elasticity is not estimated from your data, so no demand change is claimed.
       </Notice>
       <FilterBar fields={['store_nbr', 'family']} />
       <Tabs label="Status" value={status} onChange={setStatus} options={STATUS_TABS} />

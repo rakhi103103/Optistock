@@ -79,170 +79,111 @@ These calculations require appropriate inventory and sales information.
 
 | Component | Technology |
 |---|---|
-| Frontend | React.js |
+| Frontend | React 18, React Router, Recharts |
 | Build Tool | Vite |
 | Backend | Python, FastAPI |
-| Database | SQLite |
+| Database | PostgreSQL in production, SQLite for local development (SQLAlchemy) |
 | Data Processing | Pandas, NumPy |
-| Machine Learning | Scikit-learn |
-| ML Model | HistGradientBoostingRegressor |
-| API Communication | REST API |
-| Authentication | JWT |
+| Machine Learning | Scikit-learn `HistGradientBoostingRegressor` |
+| Authentication | JWT (PyJWT), Argon2 password hashing |
 
 ## 6. Project Architecture
 
 ```text
 OptiStock/
-│
 ├── api/
-│   ├── main.py
-│   ├── saas.py
-│   ├── intelligence.py
-│   └── business_metrics.py
-│
+│   ├── main.py                    FastAPI app, CORS, health, router registration
+│   ├── config.py                  environment-driven settings
+│   ├── saas.py                    auth, tenants, uploads, processing, dashboard/forecast/inventory APIs
+│   ├── data_discovery.py          column profiling, meaning detection, file roles, relationships
+│   ├── discovery_routes.py        discover / confirm-mapping endpoints
+│   ├── relationship_integration.py approved joins: orders, lines, products, stock, suppliers, ledgers
+│   ├── forecast_service.py        one stored forecast run per processed dataset (shared by all modules)
+│   ├── intelligence.py            risk, reorder, pricing, alerts, suppliers, what-if, explain, users
+│   └── business_metrics.py        dashboard metrics, central alert refresh, model performance
 ├── src/
-│   ├── data/
-│   ├── features/
-│   └── forecasting/
-│       ├── business.py
-│       ├── model.py
-│       └── ...
-│
-├── data/
-│   ├── sample/
-│   ├── processed/
-│   ├── uploads/
-│   └── optistock.db
-│
-├── frontend/
-│   └── src/
-│       ├── api/
-│       ├── components/
-│       ├── context/
-│       ├── pages/
-│       └── ...
-│
-├── requirements.txt
-└── README.md
+│   ├── features/build.py          calendar and lag features (no look-ahead)
+│   └── forecasting/               business.py (pipeline), model.py (HistGradientBoostingRegressor), metrics.py
+├── frontend/                      React app (pages, components, API client)
+├── tests/                         unit, discovery, integration and end-to-end API tests + sample datasets
+├── requirements.txt, render.yaml, Dockerfile, Procfile
+├── AUDIT_REPORT.md                what was fixed and why, schema, data flow, test results
+└── DEPLOYMENT.md                  production settings and environment variables
 ```
 
-*The structure above describes the main project areas. Individual files may change as development progresses.*
+## 7. Run Locally
 
-## 7. Installation and Setup
-
-### Prerequisites
-
-- Python
-- Node.js and npm
-- Visual Studio Code
-
-### Backend Setup
-
-Open a terminal in the project root.
-
-Create a virtual environment if one does not already exist:
+### Backend (Windows PowerShell)
 
 ```powershell
+cd "C:\Users\<you>\Desktop\Optistock"
 python -m venv .venv
-```
-
-Activate it in Windows PowerShell:
-
-```powershell
 .\.venv\Scripts\Activate.ps1
-```
-
-Install dependencies:
-
-```powershell
-pip install -r requirements.txt
-```
-
-Start the backend:
-
-```powershell
+python -m pip install -r requirements.txt
 python -m uvicorn api.main:app --reload --port 8000
 ```
 
-Backend API:
+macOS/Linux: `python3 -m venv .venv && source .venv/bin/activate`, then the same `pip` and `uvicorn` commands.
 
-```text
-http://localhost:8000
-```
+* API: http://localhost:8000 · health: http://localhost:8000/api/health · docs: http://localhost:8000/docs
+* Local data (SQLite DB, uploads, models) is stored in `data/` unless `OPTISTOCK_DATA_DIR` / `DATABASE_URL` are set (see `.env.example`).
 
-API documentation:
-
-```text
-http://localhost:8000/docs
-```
-
-### Frontend Setup
-
-Open a second terminal:
+### Frontend (second terminal)
 
 ```powershell
 cd frontend
-```
-
-Install dependencies:
-
-```powershell
+copy .env.example .env.local     # macOS/Linux: cp .env.example .env.local
 npm install
-```
-
-Start the frontend:
-
-```powershell
 npm run dev
 ```
 
-Open the local URL displayed by Vite, usually:
+Open http://localhost:5173, register a business and upload data.
 
-```text
-http://localhost:5173
+### Tests
+
+```powershell
+python -m pip install -r requirements-dev.txt
+python -m pytest -q tests
+cd frontend; npm run build
 ```
 
-## 8. Dataset Information
+`python tests/sample_datasets.py` writes six example datasets with different
+column names and structures to `tests/sample_data/` for trying the upload flow.
 
-OptiStock can work with datasets containing different types of business information.
+## 8. Data Workflow
 
-Example dataset roles:
+Registration → business details → file upload (one file or a folder) →
+column inspection → suggested meanings → user confirmation (date format,
+units vs revenue, single location, relationships) → validation and
+processing → forecast training (first request) → inventory intelligence → dashboard.
 
-| Dataset | Purpose |
-|---|---|
-| Sales history | Historical product demand |
-| Transactions | Store transaction information |
-| Inventory | Current product stock |
-| Store information | Store details |
-| Holiday calendar | Holiday-related information |
-| Pricing | Product cost and selling prices |
+OptiStock does not need fixed column names: `Qty Sold`, `units`, `quantity`
+or a value-only column can all be the units-sold field once their values pass
+validation. Different businesses can upload completely different files. See
+`AUDIT_REPORT.md` sections 4–6 for the detection logic and data flow.
 
-Different datasets may have different column names and date ranges. OptiStock must validate and map these datasets before using them.
+Before a business has processed its own data, no forecast or sample data is
+shown. Missing information is explained (for example: revenue-only data
+cannot drive stock calculations; weekly data cannot drive a daily model).
 
 ## 9. Forecasting and Data Freshness
 
-The platform must distinguish between the latest date available in an uploaded dataset and the current system date.
+* Model: `HistGradientBoostingRegressor`, evaluated on the last 16 days it did
+  not see, compared with a 28-day-average baseline using MAE and WAPE.
+* Days without a sales record count as zero demand; returns are netted.
+* If the newest record is more than 14 days old, every forecast view says so:
+  forecasts continue from the last record date, not from today.
 
-If the dataset is outdated, OptiStock should inform the user before forecasting.
+## 10. Deployment
 
-Users may choose to continue with historical data after reviewing the warning. Forecasts based on old records must be clearly labelled and must not be presented as reliable current-demand predictions.
+See `DEPLOYMENT.md` (Render Blueprint, Docker, environment variables).
 
-When newer records are uploaded, the system should validate the data, handle duplicate and overlapping records, preserve upload history and rebuild the forecasting dataset.
+## 11. Future Enhancements
 
-## 10. Future Enhancements
+- Holiday/event calendars and price-elasticity estimation from business data.
+- Object storage (S3-compatible) for uploaded files.
+- Background training queue for very large datasets.
+- Email delivery of team invitations.
 
-- Improved data freshness analysis.
-- Historical dataset version management.
-- Automatic detection of updated records.
-- More advanced inventory analytics.
-- Demand-aware dynamic pricing.
-- Supplier management and notifications.
-- Improved business reporting.
-- Advanced forecasting evaluation.
-
-## 11. Project Purpose
-
-OptiStock aims to transform business records into meaningful insights and practical decisions through Machine Learning, data analysis and intelligent inventory management.
-
-Project:Smart Inventory & Dynamic Pricing Optimizer  
+Project: Smart Inventory & Dynamic Pricing Optimizer
 Application Name: OptiStock

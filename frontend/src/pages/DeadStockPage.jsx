@@ -6,16 +6,18 @@ import { ActionChip } from '../components/Badges.jsx';
 import * as api from '../api/endpoints.js';
 import { useList } from '../hooks/useList.js';
 import { useFilters } from '../context/FiltersContext.jsx';
+import { useAppData } from '../context/AppDataContext.jsx';
 import { formatUnits, humanize } from '../utils/format.js';
 import { SUGGESTED_ACTIONS } from '../utils/constants.js';
 
 export default function DeadStockPage() {
   const { filters } = useFilters();
+  const { storeLabel } = useAppData();
   const [action, setAction] = useState('');
   const list = useList(api.getDeadStock, { store_nbr: filters.store_nbr, family: filters.family, suggested_action: action }, { sort_by: 'days_since_last_sale', sort_dir: 'desc' });
 
   const columns = [
-    { key: 'store_nbr', label: 'Store', numeric: true },
+    { key: 'store_nbr', label: 'Store', render: (r) => storeLabel(r.store_nbr) },
     { key: 'family', label: 'Product family' },
     { key: 'days_since_last_sale', label: 'Days since last sale', numeric: true, render: (r) => formatUnits(r.days_since_last_sale) },
     { key: 'avg_daily_sales_90d', label: 'Avg. daily sales (90 days)', numeric: true, render: (r) => formatUnits(r.avg_daily_sales_90d) },

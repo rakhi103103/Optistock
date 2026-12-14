@@ -19,7 +19,7 @@ export function LowDataBanner({ show, message }) {
     <div className="banner banner-warning" role="status">
       <Icon name="alert" />
       <span>
-        <strong>Limited data. </strong>
+        <strong>Read with care. </strong>
         {message || 'There is not much history for this selection, so the forecast is less certain.'}
       </span>
     </div>

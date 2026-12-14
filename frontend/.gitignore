@@ -1,6 +1,36 @@
-node_modules
-dist
+# Secrets
 .env
-.env.local
-.env.*.local
-*.log
+.env.*
+!.env.example
+frontend/.env.local
+frontend/.env.*.local
+
+# Business data, databases, trained models (never commit)
+data/
+*.db
+*.sqlite
+*.sqlite3
+*.joblib
+*.pkl
+tests/sample_data/
+tests/e2e_report.txt
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+env/
+.pytest_cache/
+
+# Node / build
+frontend/node_modules/
+frontend/dist/
+
+# Notebooks / editors / OS
+.ipynb_checkpoints/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.zip

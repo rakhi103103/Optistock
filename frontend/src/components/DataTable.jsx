@@ -56,7 +56,17 @@ export default function DataTable({
       {!data && loading && <LoadingState slow={slow} />}
       {!data && !loading && error && <ErrorState error={error} onRetry={reload} />}
       {data && <ErrorBanner error={error} onRetry={reload} />}
-      {data && items.length === 0 && <EmptyState title={emptyTitle} text={emptyText} />}
+      {data?.availability?.reason && (data.availability.available === false ? null : (
+        <div className="banner banner-info" role="note">
+          <Icon name="info" />
+          <span>{data.availability.reason}</span>
+        </div>
+      ))}
+      {data && items.length === 0 && (
+        data?.availability?.available === false && data.availability.reason
+          ? <EmptyState icon="info" title="Not available yet" text={data.availability.reason} />
+          : <EmptyState title={emptyTitle} text={emptyText} />
+      )}
 
       {data && items.length > 0 && (
         <>

@@ -16,6 +16,7 @@ import { ROUTE_ROLES } from './navigation.js';
 import HomePage from './pages/HomePage.jsx';
 import LoginPage from './pages/LoginPage.jsx';
 import RegisterPage from './pages/RegisterPage.jsx';
+import AcceptInvitePage from './pages/AcceptInvitePage.jsx';
 import DashboardPage from './pages/DashboardPage.jsx';
 import ForecastPage from './pages/ForecastPage.jsx';
 import InventoryPage from './pages/InventoryPage.jsx';
@@ -81,6 +82,15 @@ function AppRoutes() {
         element={
           <PublicOnly>
             <RegisterPage />
+          </PublicOnly>
+        }
+      />
+
+      <Route
+        path="/accept-invite"
+        element={
+          <PublicOnly>
+            <AcceptInvitePage />
           </PublicOnly>
         }
       />

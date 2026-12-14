@@ -1,4 +1,3 @@
-from api.intelligence import router as intelligence_router
 import json
 import os
 from datetime import datetime, timezone
@@ -9,11 +8,16 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
-from api.saas import router as saas_router
-from src.forecasting.metrics import mae, wape
-from api.business_metrics import router as business_metrics_router
-from api.discovery_routes import router as discovery_router
 
+from api import config as settings
+from api.saas import router as saas_router
+from api.discovery_routes import router as discovery_router
+from api.intelligence import router as intelligence_router
+from api.business_metrics import router as business_metrics_router
+import api.forecast_service  # noqa: F401  (creates the forecast_runs table at startup)
+from src.forecasting.metrics import mae, wape
+
+settings.validate_runtime()
 
 
 # ============================================================
@@ -22,55 +26,57 @@ from api.discovery_routes import router as discovery_router
 
 app = FastAPI(
     title="OptiStock API",
-    version="0.2.0"
+    version="1.0.0",
+    docs_url=None if settings.IS_PRODUCTION else "/docs",
+    redoc_url=None,
 )
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://localhost:3000"
-    ],
-    allow_methods=["*"],
-    allow_headers=["*"]
+    allow_origins=settings.CORS_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "Accept"],
 )
 
 
 # ============================================================
-# 2. LOAD DATA
+# 2. OPTIONAL LEGACY FAVORITA DEMO DATA
 # ============================================================
+# These files are never used for a business account. The /api/demo/* routes
+# exist only for the original MCA notebook demo and are disabled by default.
 
-try:
-    FUTURE = pd.read_csv("data/processed/forecast_future.csv", parse_dates=["date"])
-    BACKTEST = pd.read_csv("data/processed/backtest.csv", parse_dates=["date"])
-    STORES = pd.read_csv("data/sample/stores.csv")
-    with open("data/processed/metrics.json", encoding="utf-8") as metrics_file:
-        METRICS = json.load(metrics_file)
-    HOLIDAYS = pd.read_csv("data/sample/holidays_events.csv", parse_dates=["date"])
-    transferred = HOLIDAYS["transferred"].astype(str).str.lower().isin(["true", "1", "yes"])
-    HOLIDAYS = HOLIDAYS[
-        (HOLIDAYS["locale"] == "National")
-        & (~transferred)
-        & (HOLIDAYS["type"].isin(["Holiday", "Transfer", "Additional", "Bridge"]))
-    ]
-    GENERATED_AT = datetime.fromtimestamp(
-        os.path.getmtime("data/processed/forecast_future.csv"), tz=timezone.utc
-    ).isoformat()
-    MAX_HORIZON = FUTURE["date"].nunique()
-    LEGACY_DATA_AVAILABLE = True
-except Exception as legacy_load_error:
-    # The SaaS workspace does not depend on the optional Favorita demo files.
-    # Legacy sample endpoints report unavailable while business-scoped routes
-    # continue to operate from each tenant's uploads.
-    print("Optional legacy sample data unavailable:", repr(legacy_load_error))
-    FUTURE = pd.DataFrame(columns=["date", "store_nbr", "family", "forecast_sales"])
-    BACKTEST = pd.DataFrame(columns=["date", "store_nbr", "family", "actual_sales", "forecast_sales"])
-    STORES = pd.DataFrame(columns=["store_nbr", "city", "state", "type", "cluster"])
-    METRICS = {}
-    HOLIDAYS = pd.DataFrame(columns=["date", "locale", "transferred", "type", "description"])
-    GENERATED_AT = datetime.now(timezone.utc).isoformat()
-    MAX_HORIZON = 0
-    LEGACY_DATA_AVAILABLE = False
+FUTURE = pd.DataFrame(columns=["date", "store_nbr", "family", "forecast_sales"])
+BACKTEST = pd.DataFrame(columns=["date", "store_nbr", "family", "actual_sales", "forecast_sales"])
+STORES = pd.DataFrame(columns=["store_nbr", "city", "state", "type", "cluster"])
+METRICS = {}
+HOLIDAYS = pd.DataFrame(columns=["date", "locale", "transferred", "type", "description"])
+GENERATED_AT = datetime.now(timezone.utc).isoformat()
+MAX_HORIZON = 0
+LEGACY_DATA_AVAILABLE = False
+
+if settings.ENABLE_LEGACY_DEMO:
+    try:
+        _base = settings.BASE_DIR
+        FUTURE = pd.read_csv(_base / "data/processed/forecast_future.csv", parse_dates=["date"])
+        BACKTEST = pd.read_csv(_base / "data/processed/backtest.csv", parse_dates=["date"])
+        STORES = pd.read_csv(_base / "data/sample/stores.csv")
+        with open(_base / "data/processed/metrics.json", encoding="utf-8") as metrics_file:
+            METRICS = json.load(metrics_file)
+        HOLIDAYS = pd.read_csv(_base / "data/sample/holidays_events.csv", parse_dates=["date"])
+        transferred = HOLIDAYS["transferred"].astype(str).str.lower().isin(["true", "1", "yes"])
+        HOLIDAYS = HOLIDAYS[
+            (HOLIDAYS["locale"] == "National")
+            & (~transferred)
+            & (HOLIDAYS["type"].isin(["Holiday", "Transfer", "Additional", "Bridge"]))
+        ]
+        GENERATED_AT = datetime.fromtimestamp(
+            os.path.getmtime(_base / "data/processed/forecast_future.csv"), tz=timezone.utc
+        ).isoformat()
+        MAX_HORIZON = FUTURE["date"].nunique()
+        LEGACY_DATA_AVAILABLE = True
+    except Exception as legacy_load_error:
+        print("Optional legacy demo data unavailable:", repr(legacy_load_error))
 
 
 # ============================================================
@@ -260,11 +266,23 @@ def family_performance():
 
 @app.get("/api/health")
 def health():
+    from sqlalchemy import text
+    from api.saas import engine
+
+    database = "ok"
+    try:
+        with engine.connect() as connection:
+            connection.execute(text("SELECT 1"))
+    except Exception:
+        database = "unavailable"
 
     return {
-        "status": "ok",
-        "version": "0.3.0",
-        "legacy_sample_available": LEGACY_DATA_AVAILABLE
+        "status": "ok" if database == "ok" else "degraded",
+        "version": app.version,
+        "environment": settings.ENVIRONMENT,
+        "database": database,
+        "database_engine": "sqlite" if settings.IS_SQLITE else "server",
+        "legacy_demo_enabled": LEGACY_DATA_AVAILABLE,
     }
 
 
@@ -886,6 +904,21 @@ def dead_stock(
             "Inventory records are needed for confirmation."
         )
     }
+@app.get("/")
+def root():
+    return {"service": "OptiStock API", "health": "/api/health"}
+
+
+@app.exception_handler(Exception)
+async def unhandled_error(request, exc):
+    # Never leak stack traces or file paths to the browser.
+    print("Unhandled server error:", repr(exc))
+    return JSONResponse(
+        status_code=500,
+        content={"error_code": "SERVER_ERROR", "message": "An unexpected server error occurred."},
+    )
+
+
 # Register authentication, business and upload routes
 app.include_router(saas_router)
 app.include_router(discovery_router)

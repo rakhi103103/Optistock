@@ -6,7 +6,7 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import (
     Column, DateTime, ForeignKey, Integer, String, Text, Float,
@@ -26,6 +26,12 @@ from api.saas import (
     get_business,
     ready_upload,
     read_business_data,
+    ensure_columns,
+    normalize_role,
+    require_roles,
+    require_writer,
+    session_response,
+    password_hash,
 )
 from src.forecasting.business import forecast_business
 
@@ -153,7 +159,7 @@ class UserInvitation(Base):
     id = Column(String, primary_key=True)
     business_id = Column(String, ForeignKey("businesses.id"), index=True)
     email = Column(String(254), nullable=False)
-    role = Column(String(20), default="staff")
+    role = Column(String(20), default="viewer")
     invitation_token = Column(String, unique=True, nullable=False)
     status = Column(String(20), default="pending")
     created_at = Column(DateTime, default=datetime.utcnow)
@@ -161,54 +167,27 @@ class UserInvitation(Base):
 
 Base.metadata.create_all(bind=engine)
 
-# Safe additive migration for supplier delivery evidence. Existing business
-# supplier records are preserved and remain tenant-scoped.
-with engine.begin() as connection:
-    supplier_columns = {row[1] for row in connection.exec_driver_sql("PRAGMA table_info(business_suppliers)").fetchall()}
-    migrations = {
-        "avg_lead_time_days": "FLOAT",
-        "lead_time_std_days": "FLOAT",
-        "on_time_rate_pct": "FLOAT",
-        "delivery_count": "INTEGER NOT NULL DEFAULT 0",
-    }
-    for column_name, sql_type in migrations.items():
-        if column_name not in supplier_columns:
-            connection.exec_driver_sql(f"ALTER TABLE business_suppliers ADD COLUMN {column_name} {sql_type}")
-
-# Safe additive migration for primary supplier metadata on existing links.
-with engine.begin() as connection:
-    link_columns = {row[1] for row in connection.exec_driver_sql("PRAGMA table_info(business_supplier_products)").fetchall()}
-    if "is_primary" not in link_columns:
-        connection.exec_driver_sql("ALTER TABLE business_supplier_products ADD COLUMN is_primary INTEGER NOT NULL DEFAULT 0")
-
-# Add new business settings safely to existing SQLite databases.
-with engine.begin() as connection:
-    assumption_columns = {row[1] for row in connection.exec_driver_sql("PRAGMA table_info(business_assumptions)").fetchall()}
-    if "currency_code" not in assumption_columns:
-        connection.exec_driver_sql("ALTER TABLE business_assumptions ADD COLUMN currency_code VARCHAR(3) NOT NULL DEFAULT 'INR'")
-    if "currency_symbol" not in assumption_columns:
-        connection.exec_driver_sql("ALTER TABLE business_assumptions ADD COLUMN currency_symbol VARCHAR(8) NOT NULL DEFAULT '₹'")
-
-# Add alert metadata to existing SQLite databases without deleting records.
-with engine.begin() as connection:
-    alert_columns = {
-        row[1]
-        for row in connection.exec_driver_sql(
-            "PRAGMA table_info(business_alerts)"
-        ).fetchall()
-    }
-    if "store_nbr" not in alert_columns:
-        connection.exec_driver_sql(
-            "ALTER TABLE business_alerts ADD COLUMN store_nbr INTEGER"
-        )
-    if "family" not in alert_columns:
-        connection.exec_driver_sql(
-            "ALTER TABLE business_alerts ADD COLUMN family VARCHAR(150)"
-        )
-    if "is_active" not in alert_columns:
-        connection.exec_driver_sql(
-            "ALTER TABLE business_alerts ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1"
-        )
+# Safe additive migrations (SQLite and PostgreSQL). Existing records are kept.
+ensure_columns("business_suppliers", {
+    "avg_lead_time_days": "FLOAT",
+    "lead_time_std_days": "FLOAT",
+    "on_time_rate_pct": "FLOAT",
+    "delivery_count": "INTEGER NOT NULL DEFAULT 0",
+})
+ensure_columns("business_supplier_products", {
+    "is_primary": "INTEGER NOT NULL DEFAULT 0",
+})
+ensure_columns("business_assumptions", {
+    "currency_code": "VARCHAR(3) NOT NULL DEFAULT 'INR'",
+    "currency_symbol": "VARCHAR(8) NOT NULL DEFAULT '₹'",
+})
+ensure_columns("business_alerts", {
+    "store_nbr": "INTEGER",
+    "family": "VARCHAR(150)",
+    "is_active": "INTEGER NOT NULL DEFAULT 1",
+})
+with engine.begin() as _connection:
+    _connection.exec_driver_sql("UPDATE user_invitations SET role = 'viewer' WHERE role = 'staff'")
 
 
 # ============================================================
@@ -267,36 +246,55 @@ def assumptions_response(item):
     }
 
 
-def build_forecast(data, horizon):
-    try:
-        result = forecast_business(data, horizon)
-    except ValueError as error:
-        fail(422, str(error))
-    except Exception as error:
-        print("Business forecast error:", repr(error))
-        fail(500, "Could not calculate the business forecast.")
-
-    return pd.DataFrame(result["forecast"])
+def unit_sales_available(data):
+    if data is None or data.empty or "sales_measure" not in data.columns:
+        return False
+    measures = set(data["sales_measure"].dropna().astype(str).str.strip().str.lower().unique())
+    return measures == {"units"}
 
 
 def require_unit_sales(data):
     if data is None or "sales_measure" not in data.columns:
         fail(422, "Inventory demand calculations require sales measured in units. Please upload and map a quantity-sold column.")
-    measures = set(data["sales_measure"].dropna().astype(str).str.strip().str.lower().unique())
-    if measures != {"units"}:
+    if not unit_sales_available(data):
         fail(422, "Inventory demand calculations require unit sales. Your uploaded forecast target is revenue, which cannot be treated as stock units.")
 
 
-def get_forecast_for_inventory(data, horizon):
-    require_unit_sales(data)
-    forecast = build_forecast(data, horizon)
+def inventory_horizon(settings):
+    """One horizon for every stock calculation so all pages agree.
 
+    Covers the business lead time plus safety days, at least the model's
+    16-day evaluated window, at most the 28-day maximum.
+    """
+    from src.forecasting.business import MAX_FORECAST_HORIZON, MODEL_HORIZON
+    lead = int(settings.default_lead_time_days or 7)
+    safety = int(np.ceil(float(settings.safety_stock_days or 0)))
+    return int(min(MAX_FORECAST_HORIZON, max(MODEL_HORIZON, lead + safety)))
+
+
+def get_forecast_for_inventory(db, upload, data, horizon):
+    """Unit-demand forecast rows from the shared forecast run."""
+    from api.forecast_service import ForecastUnavailable, forecast_frame, get_forecast_run
+
+    require_unit_sales(data)
+    try:
+        run = get_forecast_run(db, upload)
+    except ForecastUnavailable as error:
+        fail(422, str(error))
+    forecast = forecast_frame(run, horizon)
     if forecast.empty:
         fail(422, "The ML model returned no forecast records.")
-
-    forecast["date"] = pd.to_datetime(forecast["date"])
-
     return forecast
+
+
+def index_forecast(forecast):
+    """(store_nbr, family) -> forecast rows, built once per request."""
+    if isinstance(forecast, dict):
+        return forecast
+    return {
+        (int(store), str(product)): group
+        for (store, product), group in forecast.groupby(["store_nbr", "family"], sort=False)
+    }
 
 
 def _risk_score(value):
@@ -313,10 +311,16 @@ def _risk_level(stockout_score, overstock_score):
 
 
 def inventory_risk(item, forecast, safety_days, lead_time):
-    selected = forecast[
-        (forecast["store_nbr"] == item.store_nbr)
-        & (forecast["family"].astype(str) == str(item.family))
-    ].sort_values("date").copy()
+    if isinstance(forecast, dict):
+        selected = forecast.get((int(item.store_nbr), str(item.family)))
+        if selected is None:
+            return None
+        selected = selected.sort_values("date").copy()
+    else:
+        selected = forecast[
+            (forecast["store_nbr"] == item.store_nbr)
+            & (forecast["family"].astype(str) == str(item.family))
+        ].sort_values("date").copy()
     if selected.empty:
         return None
 
@@ -489,8 +493,7 @@ def decide_reorder(
     if decision not in ("approved", "rejected"):
         fail(422, "Decision must be approved or rejected.")
 
-    if user.role not in ("owner", "manager"):
-        fail(403, "Your role cannot decide reorder recommendations.")
+    require_roles(user, "owner", "manager", action="decide reorder recommendations")
 
     recommendation = db.query(ReorderRecommendation).filter(
         ReorderRecommendation.id == recommendation_id,
@@ -516,7 +519,7 @@ def decide_reorder(
     }
 
 def require_owner(user):
-    if user.role != "owner":
+    if normalize_role(user.role) != "owner":
         fail(403, "Only the business owner can perform this action.")
 
 
@@ -524,9 +527,29 @@ def require_owner(user):
 # INVENTORY RISK
 # ============================================================
 
+def series_confidence(db, upload):
+    """Per store/product confidence from the shared run's evaluation window."""
+    from api.forecast_service import confidence_from_wape, get_forecast_run, ForecastUnavailable
+    try:
+        run = get_forecast_run(db, upload)
+    except ForecastUnavailable:
+        return {}
+    rows = pd.DataFrame(run.get("evaluation_rows") or [])
+    if rows.empty:
+        return {}
+    rows["abs_error"] = (rows["actual_sales"] - rows["forecast_sales"]).abs()
+    grouped = rows.groupby(["store_nbr", "family"]).agg(actual=("actual_sales", "sum"), error=("abs_error", "sum"))
+    return {
+        (int(store), str(product)): confidence_from_wape(
+            float(values.error / values.actual * 100) if values.actual > 0 else None
+        )
+        for (store, product), values in grouped.iterrows()
+    }
+
+
 @router.get("/inventory/risk")
 def get_inventory_risk(
-    horizon: int = Query(16, ge=1, le=28),
+    horizon: Optional[int] = Query(None, ge=1, le=28),
     store_nbr: Optional[int] = None,
     family: Optional[str] = None,
     risk_level: Optional[str] = None,
@@ -539,48 +562,37 @@ def get_inventory_risk(
     user: User = Depends(current_user),
     db: Session = Depends(get_db)
 ):
+    """Stockout/overstock risk for every stocked product of this business.
+
+    Alerts are refreshed centrally by the business-intelligence refresh (see
+    api.business_metrics) so this read-only page cannot disagree with it.
+    """
+    pagination = {"page": page, "page_size": page_size, "sort_by": sort_by, "sort_dir": sort_dir, "search": search}
     upload, data = get_ready_data(db, user)
     items = db.query(Inventory).filter(Inventory.business_id == user.business_id).all()
     if not items:
-        return {**paginate_rows([], {"page": page, "page_size": page_size, "sort_by": sort_by, "sort_dir": sort_dir, "search": search}), "business_id": user.business_id, "items_analyzed": 0, "availability": {"available": False, "reason": "Upload or enter current inventory before calculating stock risk."}}
+        return {**paginate_rows([], pagination), "business_id": user.business_id, "items_analyzed": 0, "availability": {"available": False, "reason": "Upload or enter current inventory before calculating stock risk."}}
     if upload is None or data.empty:
-        return {**paginate_rows([], {"page": page, "page_size": page_size, "sort_by": sort_by, "sort_dir": sort_dir, "search": search}), "business_id": user.business_id, "items_analyzed": 0, "availability": {"available": False, "reason": "Inventory records are available, but demand-risk calculations need validated unit-sales history."}}
+        return {**paginate_rows([], pagination), "business_id": user.business_id, "items_analyzed": 0, "availability": {"available": False, "reason": "Inventory records are available, but demand-risk calculations need validated unit-sales history."}}
     settings = get_assumptions(db, user.business_id)
+    effective_horizon = horizon or inventory_horizon(settings)
     try:
-        forecast = get_forecast_for_inventory(data, horizon)
-    except Exception as error:
-        return {**paginate_rows([], {"page": page, "page_size": page_size, "sort_by": sort_by, "sort_dir": sort_dir, "search": search}), "business_id": user.business_id, "items_analyzed": 0, "availability": {"available": False, "reason": str(error)}}
-    results = []
-    active_alert_keys = set()
+        forecast = index_forecast(get_forecast_for_inventory(db, upload, data, effective_horizon))
+    except HTTPException as error:
+        reason = error.detail if isinstance(error.detail, str) else "Forecast unavailable."
+        return {**paginate_rows([], pagination), "business_id": user.business_id, "items_analyzed": 0, "availability": {"available": False, "reason": reason}}
+    confidence = series_confidence(db, upload)
 
+    results = []
+    without_forecast = 0
     for item in items:
         result = inventory_risk(item, forecast, settings.safety_stock_days, settings.default_lead_time_days)
         if not result:
+            without_forecast += 1
             continue
+        result["confidence_level"] = confidence.get((int(item.store_nbr), str(item.family)), "low")
         results.append(result)
-        if result["stockout_risk"] >= 34:
-            key = f"stockout:{item.id}"
-            active_alert_keys.add(key)
-            severity = "critical" if result["stockout_risk"] >= 67 else "warning"
-            create_alert(db, user.business_id, key, "stockout", severity, "Stockout risk",
-                         f"{item.family} at store {item.store_nbr} has {result['days_of_cover']} days of cover against a {result['lead_time_days']}-day lead time.", item.store_nbr, item.family)
-        if result["overstock_risk"] >= 67:
-            key = f"overstock:{item.id}"
-            active_alert_keys.add(key)
-            create_alert(db, user.business_id, key, "overstock", "warning", "Overstock risk",
-                         f"{item.family} at store {item.store_nbr} has unusually high forecast stock coverage.", item.store_nbr, item.family)
 
-    # Deactivate inventory alerts whose triggering condition no longer exists.
-    existing_alerts = db.query(Alert).filter(
-        Alert.business_id == user.business_id,
-        Alert.alert_type.in_(["stockout", "overstock"]),
-        Alert.is_active == 1
-    ).all()
-    for alert in existing_alerts:
-        if alert.alert_key not in active_alert_keys:
-            alert.is_active = 0
-
-    db.commit()
     if store_nbr is not None:
         results = [row for row in results if row["store_nbr"] == store_nbr]
     if family:
@@ -592,7 +604,20 @@ def get_inventory_risk(
     elif risk_type == "overstock":
         results = [row for row in results if row["overstock_risk"] >= 34]
 
-    return {**paginate_rows(results, {"page": page, "page_size": page_size, "sort_by": sort_by or ("overstock_risk" if risk_type == "overstock" else "stockout_risk"), "sort_dir": sort_dir, "search": search}), "business_id": user.business_id, "items_analyzed": len(results)}
+    return {
+        **paginate_rows(results, {**pagination, "sort_by": sort_by or ("overstock_risk" if risk_type == "overstock" else "stockout_risk")}),
+        "business_id": user.business_id,
+        "items_analyzed": len(results),
+        "items_without_sales_history": without_forecast,
+        "horizon_days": effective_horizon,
+        "availability": {
+            "available": True,
+            "reason": (
+                f"{without_forecast} stocked item(s) have no matching sales history, so their demand risk cannot be calculated."
+                if without_forecast else None
+            ),
+        },
+    }
 
 
 # ============================================================
@@ -602,7 +627,7 @@ def get_inventory_risk(
 
 @router.get("/reorder/recommendations")
 def get_reorder_recommendations(
-    horizon: int = Query(16, ge=1, le=28),
+    horizon: Optional[int] = Query(None, ge=1, le=28),
     store_nbr: Optional[int] = None,
     family: Optional[str] = None,
     status: Optional[str] = None,
@@ -647,31 +672,19 @@ def get_reorder_recommendations(
         }
 
     settings = get_assumptions(db, user.business_id)
+    effective_horizon = horizon or inventory_horizon(settings)
 
     try:
-        # Train and generate the business forecast only once.
-        forecast = get_forecast_for_inventory(data, horizon)
-
-    except Exception as error:
+        forecast_lookup = index_forecast(get_forecast_for_inventory(db, upload, data, effective_horizon))
+    except HTTPException as error:
         return {
             **paginate_rows([], pagination),
             "availability": {
                 "available": False,
-                "reason": str(error)
+                "reason": error.detail if isinstance(error.detail, str) else "Forecast unavailable."
             }
         }
-
-    # Index forecasts by store and family once.
-    # This avoids scanning the complete forecast for every inventory item.
-    forecast_lookup = {}
-
-    for (store, product_family), group in forecast.groupby(
-        ["store_nbr", "family"],
-        sort=False
-    ):
-        forecast_lookup[
-            (int(store), str(product_family))
-        ] = group
+    confidence = series_confidence(db, upload)
 
     inventory_ids = [item.id for item in inventory]
 
@@ -808,7 +821,12 @@ def get_reorder_recommendations(
             "reorder_date": risk["reorder_date"],
             "expected_stockout_date": risk["expected_stockout_date"],
             "pack_size": pack_size,
-            "confidence_level": risk["confidence_level"],
+            "minimum_order_quantity": minimum_order,
+            "current_stock": risk["current_stock"],
+            "expected_demand": risk["expected_demand"],
+            "lead_time_days": risk["lead_time_days"],
+            "supplier_name": item.supplier_name,
+            "confidence_level": confidence.get((int(item.store_nbr), str(item.family)), "low"),
             "reason": (
                 risk["reason"]
                 + f" Reorder quantity includes "
@@ -844,13 +862,17 @@ def get_reorder_recommendations(
             if row["status"] == status
         ]
 
-    return paginate_rows(
-        rows,
-        {
-            **pagination,
-            "sort_by": sort_by or "reorder_date"
-        }
-    )
+    return {
+        **paginate_rows(
+            rows,
+            {
+                **pagination,
+                "sort_by": sort_by or "reorder_date"
+            }
+        ),
+        "horizon_days": effective_horizon,
+        "availability": {"available": True, "reason": None},
+    }
 
 
 
@@ -1072,9 +1094,21 @@ def get_alerts(
     sort_by: Optional[str] = None,
     sort_dir: str = "desc",
     search: Optional[str] = None,
+    refresh: bool = True,
     user: User = Depends(current_user),
     db: Session = Depends(get_db)
 ):
+    if refresh:
+        # Make sure alerts reflect the latest data even if the Dashboard was
+        # not opened first. Uses the cached forecast run, so this is cheap.
+        try:
+            from api.business_metrics import refresh_business_intelligence
+            refresh_business_intelligence(db, user)
+        except HTTPException:
+            db.rollback()
+        except Exception as error:
+            db.rollback()
+            print("Alert refresh skipped:", repr(error))
     query = db.query(Alert).filter(
         Alert.business_id == user.business_id,
         Alert.is_active == 1
@@ -1187,8 +1221,7 @@ def run_what_if(
     user: User = Depends(current_user),
     db: Session = Depends(get_db)
 ):
-    if user.role not in ("owner", "manager"):
-        fail(403, "Your role cannot run What-If simulations.")
+    require_roles(user, "owner", "manager", action="run What-If simulations")
     upload, data = get_ready_data(db, user)
     if upload is None or data.empty:
         fail(422, "What-If simulations require validated unit-sales history and a trained business forecast. Inventory-only data is not enough.")
@@ -1201,10 +1234,7 @@ def run_what_if(
         fail(404, "Inventory item not found. Upload current stock or add it in Inventory first.")
 
     settings = get_assumptions(db, user.business_id)
-    try:
-        forecast = get_forecast_for_inventory(data, body.horizon_days)
-    except Exception as error:
-        fail(422, str(error))
+    forecast = get_forecast_for_inventory(db, upload, data, body.horizon_days)
     selected = forecast[
         (forecast["store_nbr"] == body.store_nbr)
         & (forecast["family"].astype(str) == body.family)
@@ -1314,6 +1344,7 @@ def update_assumptions(
     user: User = Depends(current_user),
     db: Session = Depends(get_db)
 ):
+    require_writer(user, "edit business assumptions")
     settings = get_assumptions(db, user.business_id)
 
     for field, value in body.model_dump().items():
@@ -1340,51 +1371,110 @@ def explain_recommendation(
     user: User = Depends(current_user),
     db: Session = Depends(get_db)
 ):
-    """Explain the requested business forecast point without inventing feature attribution."""
+    """Explain one forecast point with the actual trained model.
+
+    * top_factors: local occlusion attribution — each input is replaced by its
+      typical training value and the model is re-run; the change in the
+      forecast is that input's contribution to this prediction.
+    * global_importance: held-out permutation importance from the evaluation.
+    Neither is presented as proof of causation.
+    """
+    from api.forecast_service import (
+        ForecastUnavailable, explain_point, forecast_frame, get_forecast_run,
+        evaluation_frame, metrics_for, confidence_from_wape,
+    )
     try:
         target_date = pd.to_datetime(date, errors="raise").normalize()
     except Exception:
         fail(422, "A valid date in YYYY-MM-DD format is required.")
 
-    _, data = get_ready_data(db, user)
-    result = build_forecast(data, 28)
-    selected = result[
-        (result["store_nbr"] == store_nbr)
-        & (result["family"].astype(str) == family)
-        & (pd.to_datetime(result["date"]).dt.normalize() == target_date)
-    ]
+    upload, data = get_ready_data(db, user)
+    if upload is None:
+        fail(422, "Explanations need validated sales history and a trained forecast.")
+    try:
+        run = get_forecast_run(db, upload)
+    except ForecastUnavailable as error:
+        fail(422, str(error))
+    selected = forecast_frame(run, None, store_nbr, family)
+    selected = selected[selected["date"].dt.normalize() == target_date]
     if selected.empty:
         fail(404, "No forecast point exists for this store, product and date.")
 
-    predicted = float(selected.iloc[0]["predicted_sales"])
+    row = selected.iloc[0]
+    predicted = float(row["predicted_sales"])
+    factors = explain_point(run, user.business_id, store_nbr, family, target_date)
+    if not factors:
+        # The model file can be missing on hosts with ephemeral disks; rebuild once.
+        try:
+            run = get_forecast_run(db, upload, force=True)
+            factors = explain_point(run, user.business_id, store_nbr, family, target_date)
+        except ForecastUnavailable:
+            factors = []
+    labels = {
+        "lag_21": "Sales 3 weeks earlier", "lag_28": "Sales 4 weeks earlier",
+        "roll_mean_28": "Average daily sales (28 days, 16+ days ago)",
+        "roll_mean_7": "Average daily sales (7 days, 16+ days ago)",
+        "dow_mean_4w": "Same weekday average (weeks 3-6 before)", "lag_364": "Same weekday last year",
+        "weekday": "Day of week", "month": "Month", "day_of_month": "Day of month",
+        "store_code": "Store", "family_code": "Product", "onpromotion": "Promotion",
+        "current_price": "Selling price", "price_ratio": "Price vs usual price",
+        "unit_cost": "Unit cost", "pack_size": "Pack size", "product_category_code": "Product category",
+        "is_national_holiday": "National holiday",
+    }
+    for factor in factors:
+        factor["label"] = labels.get(factor["feature"], factor["feature"])
+    importance = [
+        {**item, "label": labels.get(item["feature"], item["feature"])}
+        for item in (run.get("feature_importance") or [])[:8]
+    ]
+
     history = data[
         (pd.to_numeric(data["store_nbr"], errors="coerce") == store_nbr)
         & (data["family"].astype(str) == family)
     ].copy()
+    history["date"] = pd.to_datetime(history["date"], errors="coerce")
     history["sales"] = pd.to_numeric(history["sales"], errors="coerce")
-    recent_start = pd.to_datetime(history["date"], errors="coerce").max() - pd.Timedelta(days=27)
-    recent = history[pd.to_datetime(history["date"], errors="coerce") >= recent_start]
-    recent_average = float(recent["sales"].mean()) if not recent.empty else None
+    recent_average = None
+    if not history.empty:
+        last = pd.to_datetime(data["date"], errors="coerce").max()
+        window = history[history["date"] > last - pd.Timedelta(days=28)]
+        recent_average = float(window["sales"].sum()) / 28.0
 
-    explanation = (
-        f"The HistGradientBoostingRegressor forecast for {family} at store {store_nbr} "
-        f"on {target_date.date()} is {predicted:.2f} in the uploaded sales measurement. "
-        "The model uses calendar features (weekday, month and day of month), historical "
-        "sales lags and a rolling historical average. The uploaded business model does not "
-        "currently calculate per-prediction feature attribution, so no individual factor "
-        "is presented as the cause of this forecast."
-    )
+    series_metrics = metrics_for(evaluation_frame(run, store_nbr, family))
+    unit = run.get("sales_measure") or "units"
+    store_text = f"store {store_nbr}"
+    if "store_label" in history.columns and history["store_label"].notna().any():
+        store_text = str(history["store_label"].dropna().iloc[0])
+    parts = [
+        f"OptiStock's HistGradientBoostingRegressor forecasts {predicted:.2f} {unit} of {family} "
+        f"at {store_text} on {target_date.date()} (band {float(row['lower_bound']):.2f}–{float(row['upper_bound']):.2f})."
+    ]
     if recent_average is not None:
-        explanation += f" The recent observed average over the available 28-day window is {recent_average:.2f}."
-
+        parts.append(f"Over the last 28 days of uploaded history this product averaged {recent_average:.2f} per day (zero days included).")
+    if factors:
+        top = factors[0]
+        parts.append(
+            f"For this prediction the strongest input was '{top['label']}' (value {top['value']}), which "
+            f"{'raised' if top['contribution'] > 0 else 'lowered'} the forecast by about {abs(top['contribution']):.2f} "
+            "compared with its typical value."
+        )
+    if series_metrics.get("wape") is not None:
+        parts.append(f"On the 16-day hold-out test this series had a WAPE of {series_metrics['wape']:.1f}%.")
     return {
         "store_nbr": store_nbr,
         "family": family,
         "date": target_date.strftime("%Y-%m-%d"),
         "predicted_sales": round(predicted, 2),
-        "explanation_text": explanation,
-        "top_factors": [],
-        "feature_attribution_available": False
+        "lower_bound": round(float(row["lower_bound"]), 2),
+        "upper_bound": round(float(row["upper_bound"]), 2),
+        "baseline_sales": round(float(row["baseline_sales"]), 2),
+        "explanation_text": " ".join(parts),
+        "top_factors": factors,
+        "global_importance": importance,
+        "series_metrics": series_metrics,
+        "confidence_level": confidence_from_wape(series_metrics.get("wape")),
+        "feature_attribution_available": bool(factors),
+        "method": "local_occlusion_with_trained_model",
     }
 
 
@@ -1392,11 +1482,30 @@ def explain_recommendation(
 # USER MANAGEMENT
 # ============================================================
 
+def _user_row(item):
+    return {
+        "id": item.id,
+        "user_id": item.id,
+        "full_name": item.full_name,
+        "email": item.email,
+        "role": normalize_role(item.role),
+        "is_active": bool(item.is_active if item.is_active is not None else 1),
+        "last_login_at": item.last_login_at.isoformat() if item.last_login_at else None,
+        "created_at": item.created_at.isoformat() if item.created_at else None,
+    }
+
+
 @router.get("/users")
 def get_users(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(25, ge=1, le=100),
+    sort_by: Optional[str] = None,
+    sort_dir: str = "asc",
+    search: Optional[str] = None,
     user: User = Depends(current_user),
     db: Session = Depends(get_db)
 ):
+    require_roles(user, "owner", action="manage users")
     users = db.query(User).filter(
         User.business_id == user.business_id
     ).order_by(User.created_at).all()
@@ -1406,23 +1515,18 @@ def get_users(
         UserInvitation.status == "pending"
     ).all()
 
+    rows = [_user_row(item) for item in users]
     return {
-        "users": [
-            {
-                "id": item.id,
-                "full_name": item.full_name,
-                "email": item.email,
-                "role": item.role,
-                "created_at": item.created_at.isoformat()
-            }
-            for item in users
-        ],
+        **paginate_rows(rows, {"page": page, "page_size": page_size, "sort_by": sort_by or "full_name", "sort_dir": sort_dir, "search": search}),
+        # Backwards-compatible keys.
+        "users": rows,
         "pending_invitations": [
             {
                 "id": item.id,
                 "email": item.email,
-                "role": item.role,
+                "role": normalize_role(item.role),
                 "status": item.status,
+                "invitation_token": item.invitation_token,
                 "created_at": item.created_at.isoformat()
             }
             for item in invitations
@@ -1432,7 +1536,7 @@ def get_users(
 
 class InviteBody(BaseModel):
     email: str
-    role: str = "staff"
+    role: str = "viewer"
 
 
 @router.post("/users/invite")
@@ -1444,13 +1548,13 @@ def invite_user(
     require_owner(user)
 
     email = body.email.strip().lower()
-    role = body.role.strip().lower()
+    role = normalize_role(body.role)
 
     if "@" not in email or len(email) > 254:
         fail(422, "Enter a valid email address.")
 
-    if role not in ("staff", "manager"):
-        fail(422, "Role must be staff or manager.")
+    if role not in ("viewer", "manager"):
+        fail(422, "Role must be manager or viewer.")
 
     existing_user = db.query(User).filter(
         User.email == email
@@ -1468,7 +1572,7 @@ def invite_user(
     if existing_invite:
         fail(409, "A pending invitation already exists.")
 
-    token = str(uuid.uuid4())
+    token = uuid.uuid4().hex + uuid.uuid4().hex
 
     invitation = UserInvitation(
         id=str(uuid.uuid4()),
@@ -1487,15 +1591,69 @@ def invite_user(
         "email": email,
         "role": role,
         "invitation_token": token,
+        "accept_path": f"/accept-invite?token={token}",
         "message": (
-            "Invitation record created. Email delivery and invitation "
-            "acceptance are not implemented yet."
+            "Invitation created. OptiStock does not send email itself: share the "
+            "invitation link with this person so they can set their password."
         )
     }
 
 
+@router.get("/auth/invitation/{token}")
+def read_invitation(token: str, db: Session = Depends(get_db)):
+    invitation = db.query(UserInvitation).filter(
+        UserInvitation.invitation_token == token,
+        UserInvitation.status == "pending",
+    ).first()
+    if not invitation:
+        fail(404, "This invitation is invalid, already used or withdrawn.")
+    business = db.query(Business).filter(Business.id == invitation.business_id).first()
+    return {
+        "email": invitation.email,
+        "role": normalize_role(invitation.role),
+        "retailer_name": business.name if business else None,
+    }
+
+
+class AcceptInviteBody(BaseModel):
+    token: str = Field(min_length=10, max_length=200)
+    full_name: str = Field(min_length=2, max_length=80)
+    password: str = Field(min_length=8, max_length=128)
+
+
+@router.post("/auth/accept-invite")
+def accept_invitation(body: AcceptInviteBody, db: Session = Depends(get_db)):
+    invitation = db.query(UserInvitation).filter(
+        UserInvitation.invitation_token == body.token,
+        UserInvitation.status == "pending",
+    ).first()
+    if not invitation:
+        fail(404, "This invitation is invalid, already used or withdrawn.")
+    if db.query(User).filter(User.email == invitation.email).first():
+        fail(409, "This email already belongs to a registered user.")
+    business = db.query(Business).filter(Business.id == invitation.business_id).first()
+    if not business:
+        fail(404, "The inviting business no longer exists.")
+    new_user = User(
+        id=str(uuid.uuid4()),
+        business_id=invitation.business_id,
+        full_name=body.full_name.strip(),
+        email=invitation.email,
+        password_hash=password_hash.hash(body.password),
+        role=normalize_role(invitation.role),
+        is_active=1,
+        last_login_at=datetime.utcnow(),
+    )
+    invitation.status = "accepted"
+    db.add(new_user)
+    db.commit()
+    db.refresh(new_user)
+    return session_response(new_user, business)
+
+
 class UserUpdateBody(BaseModel):
-    role: str
+    role: Optional[str] = None
+    is_active: Optional[bool] = None
 
 
 @router.patch("/users/{user_id}")
@@ -1507,11 +1665,6 @@ def update_user(
 ):
     require_owner(user)
 
-    role = body.role.strip().lower()
-
-    if role not in ("staff", "manager"):
-        fail(422, "Role must be staff or manager.")
-
     target = db.query(User).filter(
         User.id == user_id,
         User.business_id == user.business_id
@@ -1520,20 +1673,26 @@ def update_user(
     if not target:
         fail(404, "User not found.")
 
-    if target.role == "owner":
-        fail(403, "The owner role cannot be changed.")
+    if normalize_role(target.role) == "owner":
+        fail(403, "The owner account cannot be changed here.")
 
     if target.id == user.id:
-        fail(403, "You cannot change your own role.")
+        fail(403, "You cannot change your own account here.")
 
-    target.role = role
+    if body.role is None and body.is_active is None:
+        fail(422, "Provide a role or an active status to change.")
+
+    if body.role is not None:
+        role = normalize_role(body.role)
+        if role not in ("viewer", "manager"):
+            fail(422, "Role must be manager or viewer.")
+        target.role = role
+
+    if body.is_active is not None:
+        target.is_active = 1 if body.is_active else 0
+
     db.commit()
-
-    return {
-        "status": "updated",
-        "user_id": target.id,
-        "role": target.role
-    }
+    return _user_row(target)
 
 
 # ============================================================

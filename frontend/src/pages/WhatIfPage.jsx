@@ -94,7 +94,7 @@ export default function WhatIfPage() {
             label="Store"
             value={inputs.store_nbr}
             onChange={(e) => set('store_nbr', Number(e.target.value))}
-            options={stores.map((s) => ({ value: s.store_nbr, label: `Store ${s.store_nbr}${s.city ? ` · ${s.city}` : ''}` }))}
+            options={stores.map((s) => ({ value: s.store_nbr, label: s.label || `Store ${s.store_nbr}` }))}
             error={errors.store_nbr}
           />
           <SelectField label="Product family" value={inputs.family} onChange={(e) => set('family', e.target.value)} options={families.map((f) => ({ value: f, label: f }))} error={errors.family} />
@@ -216,7 +216,7 @@ export default function WhatIfPage() {
               <button
                 type="button"
                 className="btn btn-secondary btn-small"
-                onClick={() => save({ label: `Store ${result.inputs.store_nbr} · ${result.inputs.family}`, inputs: result.inputs, scenario: result.scenario })}
+                onClick={() => save({ label: `${(stores.find((s) => String(s.store_nbr) === String(result.inputs.store_nbr))?.label) || `Store ${result.inputs.store_nbr}`} · ${result.inputs.family}`, inputs: result.inputs, scenario: result.scenario })}
               >
                 Save scenario {saved.length >= MAX_SAVED_SCENARIOS ? '(replaces oldest)' : `(${saved.length}/${MAX_SAVED_SCENARIOS})`}
               </button>

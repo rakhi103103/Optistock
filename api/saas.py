@@ -25,29 +25,24 @@ from sqlalchemy.orm import declarative_base, sessionmaker, Session
 
 
 # --------------------------------------------------
-# CONFIGURATION
+# CONFIGURATION (environment-driven, see api/config.py)
 # --------------------------------------------------
 
-BASE_DIR = Path(__file__).resolve().parent.parent
-DATA_DIR = BASE_DIR / "data"
-UPLOAD_DIR = DATA_DIR / "uploads"
+from api import config as settings
+from sqlalchemy import inspect as sa_inspect, Boolean
 
-DATA_DIR.mkdir(exist_ok=True)
-UPLOAD_DIR.mkdir(exist_ok=True)
-
-DATABASE_URL = f"sqlite:///{DATA_DIR / 'optistock.db'}"
-
-SECRET_KEY = os.getenv(
-    "OPTISTOCK_SECRET_KEY",
-    "LOCAL-ONLY-CHANGE-THIS-SECRET"
-)
-
+BASE_DIR = settings.BASE_DIR
+DATA_DIR = settings.DATA_DIR
+UPLOAD_DIR = settings.UPLOAD_DIR
+DATABASE_URL = settings.DATABASE_URL
+SECRET_KEY = settings.SECRET_KEY
 ALGORITHM = "HS256"
-TOKEN_MINUTES = 1440
+TOKEN_MINUTES = settings.TOKEN_MINUTES
 
 engine = create_engine(
     DATABASE_URL,
-    connect_args={"check_same_thread": False}
+    connect_args={"check_same_thread": False} if settings.IS_SQLITE else {},
+    pool_pre_ping=True,
 )
 
 SessionLocal = sessionmaker(
@@ -61,6 +56,30 @@ router = APIRouter(prefix="/api")
 
 password_hash = PasswordHash.recommended()
 security = HTTPBearer(auto_error=False)
+
+VALID_ROLES = ("owner", "manager", "viewer")
+
+
+def normalize_role(role):
+    """Map legacy role names onto the roles the frontend understands."""
+    value = str(role or "").strip().lower()
+    return "viewer" if value in {"staff", "viewer", "read_only", "readonly"} else value
+
+
+def ensure_columns(table_name, columns):
+    """Additive, dialect-agnostic migration: add missing columns only.
+
+    Existing rows and tables are never dropped or rewritten, so an existing
+    SQLite or PostgreSQL database upgrades in place on startup.
+    """
+    inspector = sa_inspect(engine)
+    if table_name not in inspector.get_table_names():
+        return
+    existing = {column["name"] for column in inspector.get_columns(table_name)}
+    with engine.begin() as connection:
+        for name, ddl in columns.items():
+            if name not in existing:
+                connection.exec_driver_sql(f"ALTER TABLE {table_name} ADD COLUMN {name} {ddl}")
 
 
 # --------------------------------------------------
@@ -87,6 +106,8 @@ class User(Base):
     email = Column(String(254), unique=True, index=True, nullable=False)
     password_hash = Column(String, nullable=False)
     role = Column(String(20), default="owner")
+    is_active = Column(Integer, nullable=False, default=1)
+    last_login_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
 class DatasetBatch(Base):
@@ -160,56 +181,26 @@ class StockMovement(Base):
 
 Base.metadata.create_all(bind=engine)
 
-# Safely update existing databases without deleting business data.
-with engine.begin() as connection:
-    upload_columns = {
-        row[1]
-        for row in connection.exec_driver_sql(
-            "PRAGMA table_info(uploads)"
-        ).fetchall()
-    }
-
-    if "rows_accepted" not in upload_columns:
-        connection.exec_driver_sql(
-            "ALTER TABLE uploads ADD COLUMN rows_accepted INTEGER NOT NULL DEFAULT 0"
-        )
-
-    if "dataset_id" not in upload_columns:
-        connection.exec_driver_sql(
-            "ALTER TABLE uploads ADD COLUMN dataset_id VARCHAR"
-        )
-
-    if "file_role" not in upload_columns:
-        connection.exec_driver_sql(
-            "ALTER TABLE uploads "
-            "ADD COLUMN file_role VARCHAR(30) NOT NULL DEFAULT 'unknown'"
-        )
-
-    if "detected_columns" not in upload_columns:
-        connection.exec_driver_sql(
-            "ALTER TABLE uploads ADD COLUMN detected_columns TEXT"
-        )
-
-    inventory_columns = {
-        row[1]
-        for row in connection.exec_driver_sql(
-            "PRAGMA table_info(inventory)"
-        ).fetchall()
-    }
-    if "lead_time_days" not in inventory_columns:
-        connection.exec_driver_sql(
-            "ALTER TABLE inventory ADD COLUMN lead_time_days INTEGER"
-        )
-    if "pack_size" not in inventory_columns:
-        connection.exec_driver_sql(
-            "ALTER TABLE inventory ADD COLUMN pack_size FLOAT"
-        )
-    if "minimum_order_quantity" not in inventory_columns:
-        connection.exec_driver_sql("ALTER TABLE inventory ADD COLUMN minimum_order_quantity FLOAT")
-    if "supplier_name" not in inventory_columns:
-        connection.exec_driver_sql(
-            "ALTER TABLE inventory ADD COLUMN supplier_name VARCHAR(150)"
-        )
+# Safely upgrade existing databases (SQLite or PostgreSQL) without deleting data.
+ensure_columns("uploads", {
+    "rows_accepted": "INTEGER NOT NULL DEFAULT 0",
+    "dataset_id": "VARCHAR",
+    "file_role": "VARCHAR(30) NOT NULL DEFAULT 'unknown'",
+    "detected_columns": "TEXT",
+})
+ensure_columns("inventory", {
+    "lead_time_days": "INTEGER",
+    "pack_size": "FLOAT",
+    "minimum_order_quantity": "FLOAT",
+    "supplier_name": "VARCHAR(150)",
+})
+ensure_columns("users", {
+    "is_active": "INTEGER NOT NULL DEFAULT 1",
+    "last_login_at": "TIMESTAMP",
+})
+# The UI's read-only role is "viewer"; older databases stored "staff".
+with engine.begin() as _connection:
+    _connection.exec_driver_sql("UPDATE users SET role = 'viewer' WHERE role = 'staff'")
 
 # --------------------------------------------------
 # DATABASE HELPERS
@@ -244,7 +235,7 @@ def create_token(user):
     payload = {
         "sub": user.id,
         "business_id": user.business_id,
-        "role": user.role,
+        "role": normalize_role(user.role),
         "iat": now,
         "exp": now + timedelta(minutes=TOKEN_MINUTES)
     }
@@ -255,10 +246,12 @@ def create_token(user):
 def user_response(user, business):
     return {
         "id": user.id,
+        "user_id": user.id,
         "business_id": user.business_id,
         "full_name": user.full_name,
         "email": user.email,
-        "role": user.role,
+        "role": normalize_role(user.role),
+        "is_active": bool(user.is_active if user.is_active is not None else 1),
         "retailer_name": business.name,
         "country_code": business.country_code
     }
@@ -287,7 +280,25 @@ def current_user(
     if not user:
         fail(401, "User not found.")
 
+    if user.is_active is not None and not int(user.is_active):
+        fail(401, "This account has been deactivated. Contact your business owner.")
+
+    # A token must belong to the business it was issued for.
+    if payload.get("business_id") and payload.get("business_id") != user.business_id:
+        fail(401, "Session invalid or expired.")
+
+    user.role = normalize_role(user.role)
     return user
+
+
+def require_roles(user, *roles, action="perform this action"):
+    """Server-side role enforcement. The frontend only hides controls."""
+    if normalize_role(user.role) not in roles:
+        fail(403, f"Your role ({normalize_role(user.role)}) cannot {action}.")
+
+
+def require_writer(user, action="change business data"):
+    require_roles(user, "owner", "manager", action=action)
 
 
 
@@ -1078,6 +1089,12 @@ def login(body: LoginBody, db: Session = Depends(get_db)):
     ):
         fail(401, "Incorrect email or password.")
 
+    if user.is_active is not None and not int(user.is_active):
+        fail(403, "This account has been deactivated. Contact your business owner.")
+
+    user.last_login_at = datetime.utcnow()
+    db.commit()
+    db.refresh(user)
     return session_response(user, get_business(db, user))
 
 
@@ -1200,6 +1217,7 @@ async def upload_csv(
     user: User = Depends(current_user),
     db: Session = Depends(get_db)
 ):
+    require_writer(user, "upload or change business data")
     if not file.filename:
         fail(400, "Please select a file.")
 
@@ -1222,8 +1240,8 @@ async def upload_csv(
     if not content:
         fail(400, "The uploaded file is empty.")
 
-    if len(content) > 200 * 1024 * 1024:
-        fail(413, "File exceeds the 200 MB limit.")
+    if len(content) > settings.MAX_FILE_MB * 1024 * 1024:
+        fail(413, f"File exceeds the {settings.MAX_FILE_MB} MB limit.")
 
     upload_id = str(uuid.uuid4())
     dataset_id = str(uuid.uuid4())
@@ -1373,6 +1391,7 @@ async def upload_folder(
     user: User = Depends(current_user),
     db: Session = Depends(get_db)
 ):
+    require_writer(user, "upload or change business data")
     if not files:
         fail(400, "Please select at least one file.")
 
@@ -1382,8 +1401,8 @@ async def upload_folder(
     if len(country_code) != 2:
         fail(422, "Select a valid country.")
 
-    if len(files) > 50:
-        fail(413, "You can upload a maximum of 50 files at once.")
+    if len(files) > settings.MAX_FILES_PER_BATCH:
+        fail(413, f"You can upload a maximum of {settings.MAX_FILES_PER_BATCH} files at once.")
 
     dataset_id = str(uuid.uuid4())
     folder = UPLOAD_DIR / user.business_id / dataset_id
@@ -1424,8 +1443,11 @@ async def upload_folder(
 
             total_size += len(content)
 
-            if total_size > 500 * 1024 * 1024:
-                fail(413, "The total folder upload exceeds 500 MB.")
+            if len(content) > settings.MAX_FILE_MB * 1024 * 1024:
+                fail(413, f"{filename} exceeds the {settings.MAX_FILE_MB} MB per-file limit.")
+
+            if total_size > settings.MAX_BATCH_MB * 1024 * 1024:
+                fail(413, f"The total folder upload exceeds {settings.MAX_BATCH_MB} MB.")
 
             upload_id = str(uuid.uuid4())
             original_path = folder / f"{upload_id}{extension}"
@@ -1759,11 +1781,6 @@ def build_mapped_sales_frame(
             "before processing."
         )
 
-    if (result["sales"] < 0).any():
-        raise ValueError(
-            "Negative sales values were found. "
-            "Please review the uploaded file."
-        )
 
     if (result["store_nbr"] <= 0).any():
         raise ValueError(
@@ -1784,6 +1801,7 @@ def map_dataset_files(
     user: User = Depends(current_user),
     db: Session = Depends(get_db)
 ):
+    require_writer(user, "upload or change business data")
     batch = (
         db.query(DatasetBatch)
         .filter(
@@ -1966,11 +1984,11 @@ def map_dataset_files(
             )
 
             mapped_path = os.path.join(
-                UPLOAD_DIR,
+                UPLOAD_DIR, user.business_id,
                 f"{upload.id}_mapped.csv"
             )
 
-            os.makedirs(UPLOAD_DIR, exist_ok=True)
+            os.makedirs(os.path.dirname(mapped_path), exist_ok=True)
             mapped_df.to_csv(mapped_path, index=False)
 
             upload.mapped_path = mapped_path
@@ -2042,6 +2060,7 @@ def confirm_mapping(
     user: User = Depends(current_user),
     db: Session = Depends(get_db)
 ):
+    require_writer(user, "upload or change business data")
     upload = (
         db.query(Upload)
         .filter(
@@ -2076,12 +2095,11 @@ def confirm_mapping(
         )
 
         # Save the mapped file separately.
-        os.makedirs(UPLOAD_DIR, exist_ok=True)
-
         mapped_path = os.path.join(
-            UPLOAD_DIR,
+            UPLOAD_DIR, user.business_id,
             f"{upload.id}_mapped.csv"
         )
+        os.makedirs(os.path.dirname(mapped_path), exist_ok=True)
 
         mapped_df.to_csv(mapped_path, index=False)
 
@@ -2138,6 +2156,7 @@ def combine_uploads(
     user: User = Depends(current_user),
     db: Session = Depends(get_db)
 ):
+    require_writer(user, "upload or change business data")
     # Remove duplicate IDs while preserving their order.
     upload_ids = list(dict.fromkeys(body.upload_ids))
 
@@ -2343,6 +2362,7 @@ def process_dataset(
     user: User = Depends(current_user),
     db: Session = Depends(get_db)
 ):
+    require_writer(user, "upload or change business data")
     batch = (
         db.query(DatasetBatch)
         .filter(
@@ -2465,6 +2485,9 @@ def process_dataset(
 
     frames = []
 
+    from api.relationship_integration import catalogue_product_maps
+
+    catalogue_used = False
     for upload in sales_uploads:
         try:
             df = pd.read_csv(upload.mapped_path)
@@ -2545,14 +2568,8 @@ def process_dataset(
                 )
             )
 
-        if (df["sales"] < 0).any():
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"Negative sales values found in "
-                    f"{upload.file_name}."
-                )
-            )
+        # Negative quantities are returns/credit notes. They are kept and
+        # netted against same-day sales by the forecasting pipeline.
 
         if (df["store_nbr"] <= 0).any():
             raise HTTPException(
@@ -2564,6 +2581,25 @@ def process_dataset(
             )
 
         df["store_nbr"] = df["store_nbr"].astype(int)
+
+        # Use the product catalogue's identity (product name when unique) when
+        # the sales file is linked to it by an approved product relationship, so
+        # sales, inventory and supplier records describe the same product.
+        try:
+            maps = catalogue_product_maps(batch, uploads, upload)
+        except Exception as map_error:
+            print("Catalogue mapping skipped:", repr(map_error))
+            maps = None
+        if maps:
+            keys = df["family"].astype(str).str.strip().str.casefold()
+            if "category" in maps and "product_category" not in df.columns:
+                df["product_category"] = keys.map(maps["category"])
+            if "pack_size" in maps and "pack_size" not in df.columns:
+                df["pack_size"] = keys.map(maps["pack_size"])
+            if "unit_cost" in maps and "unit_cost" not in df.columns:
+                df["unit_cost"] = keys.map(maps["unit_cost"])
+            df["family"] = [maps["family"].get(key, original) for key, original in zip(keys, df["family"].astype(str))]
+            catalogue_used = True
 
         frames.append(df)
 
@@ -2631,6 +2667,9 @@ def process_dataset(
         if column in combined.columns:
             aggregation[column] = "last"
 
+    if "store_source_label" in combined.columns:
+        aggregation["store_source_label"] = "first"
+
     processed = (
         combined
         .groupby(
@@ -2647,18 +2686,21 @@ def process_dataset(
             detail="No valid sales records remain after processing."
         )
 
+    if "store_source_label" in processed.columns:
+        processed = processed.rename(columns={"store_source_label": "store_label"})
+    negative_rows = int((combined["sales"] < 0).sum())
+
     if processed["sales"].isna().any():
         raise HTTPException(
             status_code=400,
             detail="Processed sales contain missing target values."
         )
 
-    os.makedirs(UPLOAD_DIR, exist_ok=True)
-
     processed_path = os.path.join(
-        UPLOAD_DIR,
+        UPLOAD_DIR, user.business_id,
         f"{dataset_id}_processed_sales.csv"
     )
+    os.makedirs(os.path.dirname(processed_path), exist_ok=True)
 
     processed.to_csv(
         processed_path,
@@ -2692,7 +2734,7 @@ def process_dataset(
             user_id=user.id,
             file_name="Processed sales dataset",
             country_code=batch.country_code,
-            city=batch.city,
+            city=batch.city or "Multiple",
             original_path=processed_path,
             mapped_path=processed_path,
             status="ready",
@@ -2710,8 +2752,9 @@ def process_dataset(
     try:
         db.commit()
         db.refresh(generated)
-    except Exception:
+    except Exception as save_error:
         db.rollback()
+        print("Processed dataset save failed:", repr(save_error))
         raise HTTPException(
             status_code=500,
             detail="Could not save the processed dataset."
@@ -2727,8 +2770,13 @@ def process_dataset(
             )
             inventory_sync.append({"source": "sales_history", **result})
 
+        has_catalogue = any(u.file_role == "products" for u in uploads)
         for support_upload in uploads:
             if support_upload.file_role not in {"inventory", "pricing"} or not support_upload.mapped_path:
+                continue
+            if has_catalogue and support_upload.file_role == "inventory":
+                # Synchronized below through the approved catalogue relationship,
+                # using the same product identity as the sales history.
                 continue
             try:
                 if support_upload.file_role == "inventory":
@@ -2795,6 +2843,7 @@ def process_dataset(
         },
         "inventory_sync": inventory_sync,
         "supplier_sync": supplier_sync,
+        "return_rows": negative_rows,
         "message": (
             "Sales files were combined and validated successfully. "
             "The forecasting model can now use this processed dataset."
@@ -2834,6 +2883,50 @@ def upload_history(
 # BUSINESS DASHBOARD SUMMARY
 # --------------------------------------------------
 
+def _sales_frame(upload):
+    """Processed sales rows for one business upload with parsed types."""
+    df = read_business_data(upload)
+    if df.empty or not {"date", "store_nbr", "family", "sales"}.issubset(df.columns):
+        return pd.DataFrame(columns=["date", "store_nbr", "family", "sales"])
+    df = df.copy()
+    df["date"] = pd.to_datetime(df["date"], errors="coerce")
+    df["store_nbr"] = pd.to_numeric(df["store_nbr"], errors="coerce")
+    df["sales"] = pd.to_numeric(df["sales"], errors="coerce")
+    df["family"] = df["family"].astype(str).str.strip()
+    return df.dropna(subset=["date", "store_nbr", "sales"]).assign(store_nbr=lambda f: f["store_nbr"].astype(int))
+
+
+STALE_DATA_DAYS = 14
+
+
+def data_freshness(last_date):
+    """How old the newest sales record is compared with today (UTC)."""
+    if last_date is None or pd.isna(last_date):
+        return None
+    last = pd.Timestamp(last_date).normalize()
+    today = pd.Timestamp(datetime.now(timezone.utc).date())
+    age = int((today - last).days)
+    stale = age > STALE_DATA_DAYS
+    return {
+        "latest_record_date": last.strftime("%Y-%m-%d"),
+        "today": today.strftime("%Y-%m-%d"),
+        "days_since_latest_record": age,
+        "is_stale": stale,
+        "message": (
+            f"Your latest sales record is from {last.strftime('%d %b %Y')} ({age} days ago). "
+            "Forecasts continue from that date, not from today; upload newer sales to forecast the coming days."
+            if stale else None
+        ),
+    }
+
+
+def _store_labels(df):
+    if "store_label" not in df.columns:
+        return {}
+    labels = df.dropna(subset=["store_label"]).drop_duplicates("store_nbr")
+    return {int(row.store_nbr): str(row.store_label) for row in labels.itertuples(index=False)}
+
+
 @router.get("/business/dashboard")
 def business_dashboard(
     user: User = Depends(current_user),
@@ -2843,21 +2936,38 @@ def business_dashboard(
     inventory = db.query(Inventory).filter(
         Inventory.business_id == user.business_id
     ).all()
-    df = read_business_data(upload) if upload else pd.DataFrame()
-    has_sales = not df.empty and {"sales", "date", "store_nbr", "family"}.issubset(df.columns)
+    df = _sales_frame(upload) if upload else pd.DataFrame()
+    has_sales = not df.empty
+    measure = None
+    if has_sales and "sales_measure" in df.columns:
+        values = df["sales_measure"].dropna().astype(str).str.lower().unique().tolist()
+        measure = values[0] if len(values) == 1 else None
+    recent = None
+    if has_sales:
+        last = df["date"].max()
+        window = df[df["date"] > last - pd.Timedelta(days=28)]
+        recent = round(float(window["sales"].sum()), 2)
     return {
         "business_id": user.business_id,
         "upload_id": upload.id if upload else None,
-        "source": "business_upload" if upload else "business_inventory",
+        "source": "business_upload" if upload else ("business_inventory" if inventory else "no_business_data"),
         "sales_available": has_sales,
-        "total_sales": round(float(pd.to_numeric(df["sales"], errors="coerce").fillna(0).sum()), 2) if has_sales else None,
-        "average_daily_record_sales": round(float(pd.to_numeric(df["sales"], errors="coerce").mean()), 2) if has_sales else None,
-        "total_rows": len(df) if has_sales else 0,
+        "sales_measure": measure,
+        "total_sales": round(float(df["sales"].sum()), 2) if has_sales else None,
+        "sales_last_28_days": recent,
+        "average_daily_sales": round(float(df.groupby("date")["sales"].sum().mean()), 2) if has_sales else None,
+        "total_rows": int(len(df)),
         "stores": int(df["store_nbr"].nunique()) if has_sales else len({item.store_nbr for item in inventory}),
         "products": int(df["family"].nunique()) if has_sales else len({item.family for item in inventory}),
         "inventory_items": len(inventory),
-        "date_min": str(pd.to_datetime(df["date"], errors="coerce").min().date()) if has_sales and pd.to_datetime(df["date"], errors="coerce").notna().any() else None,
-        "date_max": str(pd.to_datetime(df["date"], errors="coerce").max().date()) if has_sales and pd.to_datetime(df["date"], errors="coerce").notna().any() else None,
+        "inventory_units": round(float(sum(float(item.current_stock or 0) for item in inventory)), 2),
+        "inventory_value_at_cost": (
+            round(float(sum(float(item.current_stock or 0) * float(item.unit_cost) for item in inventory if item.unit_cost)), 2)
+            if any(item.unit_cost for item in inventory) else None
+        ),
+        "date_min": df["date"].min().strftime("%Y-%m-%d") if has_sales else None,
+        "date_max": df["date"].max().strftime("%Y-%m-%d") if has_sales else None,
+        "freshness": data_freshness(df["date"].max()) if has_sales else None,
         "message": None if has_sales else "Inventory workspace is ready. Sales forecasting and demand-based analysis become available after valid dated sales history is uploaded.",
     }
 
@@ -2874,43 +2984,48 @@ def business_filters(
 ):
     """Return store/product/date filters from the authenticated business upload."""
     upload = ready_upload(db, user)
+    inventory = db.query(Inventory).filter(
+        Inventory.business_id == user.business_id
+    ).order_by(Inventory.store_nbr, Inventory.family).all()
     if not upload:
-        # The Upload page is available before a dataset exists. Return only
-        # manually entered inventory filters, if any; never sample data.
-        inventory = db.query(Inventory).filter(
-            Inventory.business_id == user.business_id
-        ).order_by(Inventory.store_nbr, Inventory.family).all()
+        # Never sample data: only this business's own inventory, if any.
         store_ids = sorted({item.store_nbr for item in inventory})
         return {
             "source": "business_inventory" if inventory else "no_business_data",
             "upload_id": None,
             "stores": [
-                {"store_nbr": number, "city": "", "state": "", "type": "", "cluster": None}
+                {"store_nbr": number, "label": f"Store {number}", "city": "", "state": "", "type": "", "cluster": None}
                 for number in store_ids
             ],
             "families": sorted({item.family for item in inventory}),
             "date_min": None,
-            "date_max": None
+            "date_max": None,
+            "default_store_nbr": store_ids[0] if store_ids else None,
+            "default_family": inventory[0].family if inventory else None,
         }
 
-    data = read_business_data(upload)
-    data["date"] = pd.to_datetime(data["date"], errors="coerce")
-    stores = []
-    for store_nbr in sorted(pd.to_numeric(data["store_nbr"], errors="coerce").dropna().astype(int).unique()):
-        stores.append({
+    data = _sales_frame(upload)
+    labels = _store_labels(data)
+    volume = data.groupby(["store_nbr", "family"])["sales"].sum().sort_values(ascending=False)
+    store_volume = data.groupby("store_nbr")["sales"].sum().sort_values(ascending=False)
+    stores = [
+        {
             "store_nbr": int(store_nbr),
-            "city": upload.city or "",
-            "state": "",
-            "type": "",
-            "cluster": None
-        })
+            "label": labels.get(int(store_nbr)) or f"Store {int(store_nbr)}",
+            "city": "", "state": "", "type": "", "cluster": None,
+        }
+        for store_nbr in store_volume.index
+    ]
+    top = volume.index[0] if len(volume) else (None, None)
     return {
         "source": "business_upload",
         "upload_id": upload.id,
         "stores": stores,
-        "families": sorted(data["family"].dropna().astype(str).str.strip().unique().tolist()),
-        "date_min": data["date"].min().strftime("%Y-%m-%d") if data["date"].notna().any() else None,
-        "date_max": data["date"].max().strftime("%Y-%m-%d") if data["date"].notna().any() else None
+        "families": sorted(data["family"].dropna().astype(str).unique().tolist()),
+        "date_min": data["date"].min().strftime("%Y-%m-%d") if not data.empty else None,
+        "date_max": data["date"].max().strftime("%Y-%m-%d") if not data.empty else None,
+        "default_store_nbr": int(top[0]) if top[0] is not None else None,
+        "default_family": str(top[1]) if top[1] is not None else None,
     }
 
 
@@ -2919,69 +3034,111 @@ def business_forecast(
     horizon: int = 7,
     store_nbr: int | None = None,
     family: str | None = None,
+    history_days: int = 120,
     user: User = Depends(current_user),
     db: Session = Depends(get_db)
 ):
+    """Forecast for the whole business, one store, one product or one series.
+
+    Uses the shared forecast run (one trained HistGradientBoostingRegressor per
+    processed dataset), so this page agrees with Inventory, Reorder, What-If
+    and Performance.
+    """
+    from api.forecast_service import (
+        ForecastUnavailable, confidence_from_wape, evaluation_frame,
+        forecast_frame, get_forecast_run, metrics_for,
+    )
+    from src.forecasting.business import MAX_FORECAST_HORIZON, MODEL_HORIZON
+
+    if horizon < 1 or horizon > MAX_FORECAST_HORIZON:
+        fail(422, f"horizon must be between 1 and {MAX_FORECAST_HORIZON} days.")
     upload = ready_upload(db, user)
     if not upload:
         fail(422, "No validated sales history is available. Upload and process sales data before requesting a forecast.")
-    df = read_business_data(upload)
-    support_data = read_supporting_files(db, upload, user)
-    measures = set(df["sales_measure"].dropna().astype(str).str.strip().str.lower()) if "sales_measure" in df.columns else set()
-    sales_measure = next(iter(measures)) if len(measures) == 1 else "business_sales"
-    selected_data = df.copy()
+
+    sales = _sales_frame(upload)
+    selected = sales
     if store_nbr is not None:
-        selected_data = selected_data[pd.to_numeric(selected_data["store_nbr"], errors="coerce") == int(store_nbr)]
+        selected = selected[selected["store_nbr"] == int(store_nbr)]
     if family:
-        selected_data = selected_data[selected_data["family"].astype(str) == str(family)]
-    if selected_data.empty:
-        fail(404, "No validated sales history exists for the selected business, store and product.")
+        selected = selected[selected["family"] == str(family)]
+    if selected.empty:
+        fail(404, "No validated sales history exists for this store and product combination.")
+
     try:
-        result = forecast_business(selected_data, horizon)
-    except ValueError as error:
+        run = get_forecast_run(db, upload)
+    except ForecastUnavailable as error:
         fail(422, str(error))
-    except Exception as error:
-        print("Business ML forecast error:", repr(error))
-        fail(500, "The ML forecasting process failed.")
 
-    forecast_rows = result.get("forecast", [])
-    if not forecast_rows:
-        fail(404, "No forecast exists for this business, store and product selection.")
+    points_frame = forecast_frame(run, horizon, store_nbr, family)
+    if points_frame.empty:
+        fail(404, "The model produced no forecast for this selection (the product may have no recent sales history).")
+    points_frame = points_frame.groupby("date", as_index=False)[["predicted_sales", "baseline_sales", "lower_bound", "upper_bound"]].sum()
+    evaluation = evaluation_frame(run, store_nbr, family)
+    metrics = metrics_for(evaluation)
+    series_count = int(selected.groupby(["store_nbr", "family"]).ngroups)
 
-    history = selected_data.copy()
-    history["date"] = pd.to_datetime(history["date"], errors="coerce")
-    history["sales"] = pd.to_numeric(history["sales"], errors="coerce")
-    history = history.dropna(subset=["date", "sales"]).groupby("date", as_index=False)["sales"].sum().sort_values("date")
+    daily = selected.groupby("date")["sales"].sum()
+    daily = daily.reindex(pd.date_range(daily.index.min(), sales["date"].max(), freq="D"), fill_value=0.0)
+    if history_days and history_days > 0:
+        daily = daily.iloc[-int(history_days):]
 
-    points = [{
-        "date": row["date"],
-        "forecast_sales": row["predicted_sales"],
-        "baseline_sales": row.get("baseline_sales"),
-        "lower_bound": None,
-        "upper_bound": None,
-    } for row in forecast_rows]
-    evaluation = result.get("evaluation", {})
+    measure = run.get("sales_measure") or "units"
+    # The shared run is built for 28 days; describe only the requested horizon.
+    warnings = [w for w in (run.get("warnings") or []) if not str(w).startswith("Days ")]
+    if horizon > MODEL_HORIZON:
+        warnings.append(
+            f"Days {MODEL_HORIZON + 1}-{horizon} are beyond the {MODEL_HORIZON}-day window the model was "
+            "evaluated on; treat them as indicative."
+        )
+    low_volume = float(evaluation["actual_sales"].sum()) < 20 if not evaluation.empty else True
+    if low_volume:
+        warnings.append("This selection sold very little during the evaluation window, so its forecast is less reliable.")
+    if series_count > 1:
+        warnings.append(f"Values are the sum of {series_count} store/product series; the band is the sum of their individual bands (conservative).")
+    freshness = data_freshness(sales["date"].max())
+    if freshness and freshness["is_stale"]:
+        warnings.insert(0, freshness["message"])
+
     return {
-        **result,
         "source": "business_upload",
         "upload_id": upload.id,
+        "run_id": run.get("run_id"),
+        "generated_at": run.get("generated_at"),
         "store_nbr": store_nbr,
         "family": family,
-        "horizon_days": horizon,
-        "sales_measure": sales_measure,
-        "model_name": result.get("model", "HistGradientBoostingRegressor"),
-        "generated_at": datetime.now(timezone.utc).isoformat(),
-        "history": [{"date": row.date.strftime("%Y-%m-%d"), "actual_sales": round(float(row.sales), 2)} for row in history.itertuples(index=False)],
-        "points": points,
-        "metrics": {
-            "mae": evaluation.get("mae"), "wape": evaluation.get("wape"),
-            "baseline_mae": evaluation.get("baseline_mae"), "baseline_wape": evaluation.get("baseline_wape"),
-            "improvement_pct": evaluation.get("improvement_pct"),
-        },
+        "series_count": series_count,
+        "horizon_days": int(horizon),
+        "model_horizon_days": MODEL_HORIZON,
+        "sales_measure": measure,
+        "model": run.get("model"),
+        "model_name": run.get("model"),
+        "features_used": run.get("features_used", []),
+        "confidence_level": confidence_from_wape(metrics.get("wape")),
+        "low_data_warning": bool(low_volume or horizon > MODEL_HORIZON or (freshness and freshness["is_stale"])),
+        "freshness": freshness,
+        "data_warning_message": " ".join(warnings) if warnings else None,
+        "warnings": warnings,
+        "history": [
+            {"date": day.strftime("%Y-%m-%d"), "actual_sales": round(float(value), 2)}
+            for day, value in daily.items()
+        ],
+        "points": [
+            {
+                "date": row.date.strftime("%Y-%m-%d"),
+                "forecast_sales": round(float(row.predicted_sales), 2),
+                "baseline_sales": round(float(row.baseline_sales), 2),
+                "lower_bound": round(float(row.lower_bound), 2),
+                "upper_bound": round(float(row.upper_bound), 2),
+            }
+            for row in points_frame.itertuples(index=False)
+        ],
+        "total_forecast": round(float(points_frame["predicted_sales"].sum()), 2),
+        "metrics": metrics,
+        "evaluation": run.get("evaluation", {}),
+        "data_quality": run.get("data_quality", {}),
+        "assumptions": run.get("assumptions", []),
         "holidays_in_window": [],
-        "confidence_level": None,
-        "low_data_warning": False,
-        "supporting_files": {role: {"loaded": data is not None, "rows": len(data) if data is not None else 0} for role, data in support_data.items()},
     }
 
 
@@ -3006,6 +3163,7 @@ def save_inventory(
     user: User = Depends(current_user),
     db: Session = Depends(get_db)
 ):
+    require_writer(user, "upload or change business data")
     if body.current_stock < 0:
         fail(422, "Stock cannot be negative.")
 
@@ -3118,6 +3276,7 @@ def stock_movement(
     user: User = Depends(current_user),
     db: Session = Depends(get_db)
 ):
+    require_writer(user, "upload or change business data")
     item = db.query(Inventory).filter(
         Inventory.id == body.inventory_id,
         Inventory.business_id == user.business_id

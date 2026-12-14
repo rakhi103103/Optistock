@@ -10,6 +10,7 @@ import Icon from '../components/Icon.jsx';
 import * as api from '../api/endpoints.js';
 import { useApi } from '../hooks/useApi.js';
 import { useFilters } from '../context/FiltersContext.jsx';
+import { useAppData } from '../context/AppDataContext.jsx';
 import { formatDate, formatDateTime, formatDateWithWeekday, formatNumber, formatPct, formatUnits, isNil } from '../utils/format.js';
 import { isWithin } from '../utils/dates.js';
 
@@ -43,6 +44,8 @@ function comparisonSentence(m) {
 }
 
 function ForecastBody({ data, dateFrom, dateTo, onExplain }) {
+  const { storeLabel } = useAppData();
+  const unit = data.sales_measure === 'revenue' ? 'in revenue' : 'units';
   const m = data.metrics || {};
   const history = (Array.isArray(data.history) ? data.history : []).filter((h) => isWithin(h.date, dateFrom || null, dateTo || null));
   const points = Array.isArray(data.points) ? data.points : [];
@@ -58,7 +61,7 @@ function ForecastBody({ data, dateFrom, dateTo, onExplain }) {
         <div className="card-head">
           <div>
             <h2 className="section-title">
-              Store {data.store_nbr} · {data.family} · next {data.horizon_days} days
+              {storeLabel(data.store_nbr)} · {data.family} · next {data.horizon_days} days
             </h2>
             <p className="small muted">
               {data.model_name || 'Model'} · generated {formatDateTime(data.generated_at)}
@@ -72,8 +75,8 @@ function ForecastBody({ data, dateFrom, dateTo, onExplain }) {
           </div>
         </div>
         <p className="forecast-range">
-          Likely total: <strong>{formatUnits(total('lower_bound'))} – {formatUnits(total('upper_bound'))}</strong> units
-          <span className="muted"> (central estimate about {formatUnits(total('forecast_sales'))})</span>
+          Likely total: <strong>{formatUnits(total('lower_bound'))} – {formatUnits(total('upper_bound'))}</strong> {unit}
+          <span className="muted"> (central estimate about {formatUnits(total('forecast_sales'))}; band from the model's own test-period errors)</span>
         </p>
         <ForecastChart history={history} points={points} />
       </section>
@@ -132,7 +135,7 @@ function ForecastBody({ data, dateFrom, dateTo, onExplain }) {
         <section className="card">
           <h2 className="section-title">Holidays in this window</h2>
           {holidays.length === 0 ? (
-            <p className="muted">No holidays or events fall inside the forecast window.</p>
+            <p className="muted">No holiday calendar is connected for your business, so holidays are not used by the model.</p>
           ) : (
             <ul className="holiday-list">
               {holidays.map((h) => (

@@ -831,6 +831,8 @@ def integrate_approved_dataset(db, user, batch, uploads) -> dict[str, Any] | Non
         "sales": quantity_values,
         "sales_measure": "units",
     })
+    if joined_store_col and joined_store_col in joined.columns:
+        sales["store_label"] = joined[joined_store_col].astype("string").str.strip()
     if line_price_col and line_price_col in joined.columns:
         price = _numeric_values(joined[line_price_col])
         sales["revenue"] = quantity_values * price
@@ -849,7 +851,7 @@ def integrate_approved_dataset(db, user, batch, uploads) -> dict[str, Any] | Non
     if joined_product_category_col and joined_product_category_col in joined.columns:
         sales["product_category"] = joined[joined_product_category_col].astype("string").str.strip()
 
-    valid = sales["date"].notna() & sales["store_nbr"].notna() & (sales["store_nbr"] > 0) & sales["family"].notna() & (sales["family"].str.len() > 0) & sales["sales"].notna() & (sales["sales"] >= 0)
+    valid = sales["date"].notna() & sales["store_nbr"].notna() & (sales["store_nbr"] > 0) & sales["family"].notna() & (sales["family"].str.len() > 0) & sales["sales"].notna()
     sales = sales.loc[valid].copy()
     if sales.empty:
         raise ValueError("No valid dated unit-sales rows remain after joining the approved files.")
@@ -868,6 +870,8 @@ def integrate_approved_dataset(db, user, batch, uploads) -> dict[str, Any] | Non
         aggregation["pack_size"] = "mean"
     if "product_category" in sales.columns:
         aggregation["product_category"] = "first"
+    if "store_label" in sales.columns:
+        aggregation["store_label"] = "first"
     processed = sales.groupby(["date", "store_nbr", "family"], as_index=False).agg(aggregation)
 
     # Inventory is sourced independently from the products snapshot, never inferred from sales.
@@ -1465,11 +1469,12 @@ def integrate_approved_dataset(db, user, batch, uploads) -> dict[str, Any] | Non
         else:
             movement_sync["message"] = "Historical movement/return file did not contain validated product, branch, date and quantity fields."
 
-    output_path = Path(UPLOAD_DIR) / f"{batch.id}_relationship_sales.csv"
+    output_path = Path(UPLOAD_DIR) / str(user.business_id) / f"{batch.id}_relationship_sales.csv"
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     processed.to_csv(output_path, index=False)
     generated = db.query(Upload).filter(Upload.business_id == user.business_id, Upload.dataset_id == batch.id, Upload.file_name == "Processed sales dataset").first()
     if generated is None:
-        generated = Upload(id=str(uuid.uuid4()), business_id=user.business_id, user_id=user.id, file_name="Processed sales dataset", country_code=batch.country_code, city=batch.city or "", original_path=str(output_path), mapped_path=str(output_path), status="ready", rows_accepted=len(processed), dataset_id=batch.id, file_role="sales_history", detected_columns=json.dumps(list(processed.columns)))
+        generated = Upload(id=str(uuid.uuid4()), business_id=user.business_id, user_id=user.id, file_name="Processed sales dataset", country_code=batch.country_code, city=batch.city or "Multiple", original_path=str(output_path), mapped_path=str(output_path), status="ready", rows_accepted=len(processed), dataset_id=batch.id, file_role="sales_history", detected_columns=json.dumps(list(processed.columns)))
         db.add(generated)
     else:
         generated.original_path = str(output_path)
@@ -1490,6 +1495,53 @@ def integrate_approved_dataset(db, user, batch, uploads) -> dict[str, Any] | Non
         "stock_movement_sync": movement_sync,
         "message": "Approved sales, product, inventory, pricing, supplier and historical stock evidence was integrated into this business workspace. Historical movements are recorded for audit; the latest stock snapshot remains authoritative.",
     }
+
+
+def catalogue_product_maps(batch, uploads, sales_upload) -> dict[str, Any] | None:
+    """Product identity from an approved product catalogue for a flat sales file.
+
+    Returns {"family": {source_key_casefold: display_family}, "category": {...},
+    "unit_cost": {...}, "catalogue_upload_id": id} when the sales file and the
+    catalogue are linked by an approved product relationship; otherwise None.
+    The same family values are used for inventory and supplier links, so sales
+    history, stock and suppliers refer to one product identity.
+    """
+    catalogues = [u for u in uploads if u.file_role == "products"]
+    if len(catalogues) != 1:
+        return None
+    products_upload = catalogues[0]
+    review_path = Path(products_upload.original_path).parent / f"{batch.id}_relationship_review.json"
+    if not review_path.is_file():
+        return None
+    try:
+        review = json.loads(review_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    products_raw, products_sidecar = _read_table(products_upload)
+    _, sales_sidecar = _read_table(sales_upload)
+    candidate = _approved_candidate(review, sales_upload.file_name, products_upload.file_name,
+                                    "product_id", sales_sidecar, products_sidecar)
+    if not candidate:
+        return None
+    _, catalogue_keys = _candidate_keys(candidate, sales_upload.file_name, products_upload.file_name)
+    key_col = catalogue_keys[0]
+    if key_col not in products_raw.columns:
+        return None
+    keys = products_raw[key_col].astype("string").str.strip().str.casefold()
+    if keys.dropna().duplicated().any():
+        return None
+    meanings = _semantic_columns(products_raw, products_sidecar, products_upload.file_name)
+    name_col = _pick(meanings, "product_name")
+    family = _family_lookup(products_raw, key_col, name_col)
+    result = {"family": family, "catalogue_upload_id": products_upload.id}
+    for field, target in (("category", "category"), ("unit_cost", "unit_cost"), ("pack_size", "pack_size")):
+        column = _pick(meanings, field)
+        if column and column in products_raw.columns:
+            values = products_raw[column] if field == "category" else _numeric_values(products_raw[column])
+            result[target] = {
+                str(k): v for k, v in zip(keys, values) if pd.notna(k) and pd.notna(v)
+            }
+    return result
 
 
 def sync_products_inventory_only(db, user, batch, uploads) -> dict[str, Any] | None:
@@ -1552,15 +1604,31 @@ def sync_products_inventory_only(db, user, batch, uploads) -> dict[str, Any] | N
             joined = raw
 
         store_values = _canonical_location_ids(joined[store_col])
+        renames = (join_stats or {}).get("right_column_renames", {}) if isinstance(join_stats, dict) else {}
+
+        def value(field, numeric=True):
+            """Inventory file value first, then the approved product catalogue's value."""
+            own = meanings.get(field)
+            series = None
+            if own and own in joined.columns:
+                series = _numeric_values(joined[own]) if numeric else joined[own].astype("string").str.strip()
+            if products_map and joined is not raw:
+                cat = products_map.get(field)
+                cat = renames.get(cat, cat) if cat else None
+                if cat and cat in joined.columns and cat != own:
+                    fallback = _numeric_values(joined[cat]) if numeric else joined[cat].astype("string").str.strip()
+                    series = fallback if series is None else series.fillna(fallback)
+            return series if series is not None else pd.NA
+
         frame = pd.DataFrame({
             "store_nbr": store_values,
             "family": family_values,
             "current_stock": _numeric_values(joined[stock_col]),
-            "unit_cost": _numeric_values(joined[meanings["unit_cost"]]) if "unit_cost" in meanings else pd.NA,
-            "current_price": _numeric_values(joined[meanings["unit_price"]]) if "unit_price" in meanings else pd.NA,
-            "lead_time_days": _numeric_values(joined[meanings["lead_time_days"]]) if "lead_time_days" in meanings else pd.NA,
-            "pack_size": _numeric_values(joined[meanings["pack_size"]]) if "pack_size" in meanings else pd.NA,
-            "supplier_name": joined[meanings["supplier_name"]].astype("string").str.strip() if "supplier_name" in meanings else pd.NA,
+            "unit_cost": value("unit_cost"),
+            "current_price": value("unit_price"),
+            "lead_time_days": value("lead_time_days"),
+            "pack_size": value("pack_size"),
+            "supplier_name": value("supplier_name", numeric=False),
         })
         valid = (
             frame["store_nbr"].notna() & (frame["store_nbr"] > 0)

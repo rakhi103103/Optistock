@@ -286,6 +286,14 @@ const login = useCallback(
     [startSession]
   );
 
+  const acceptInvite = useCallback(
+    async (values) => {
+      const data = await api.acceptInvite(values);
+      return data && data.access_token ? startSession(data) : null;
+    },
+    [startSession]
+  );
+
   const logout = useCallback(async () => {
     try {
       await api.logout();
@@ -309,9 +317,10 @@ const login = useCallback(
       isRestoring,
       login,
       register,
+      acceptInvite,
       logout
     }),
-    [session, isRestoring, login, register, logout]
+    [session, isRestoring, login, register, acceptInvite, logout]
   );
 
   return (

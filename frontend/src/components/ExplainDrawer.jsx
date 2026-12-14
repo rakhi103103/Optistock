@@ -3,6 +3,7 @@ import Icon from './Icon.jsx';
 import { LoadingState, ErrorState } from './States.jsx';
 import * as api from '../api/endpoints.js';
 import { useApi } from '../hooks/useApi.js';
+import { useAppData } from '../context/AppDataContext.jsx';
 import { FEATURE_LABELS } from '../utils/constants.js';
 import { formatDateWithWeekday, formatNumber } from '../utils/format.js';
 
@@ -12,6 +13,7 @@ import { formatDateWithWeekday, formatNumber } from '../utils/format.js';
  */
 export default function ExplainDrawer({ target, onClose }) {
   const open = !!target;
+  const { storeLabel } = useAppData();
   const panelRef = useRef(null);
   const returnFocus = useRef(null);
 
@@ -67,7 +69,7 @@ export default function ExplainDrawer({ target, onClose }) {
           <div>
             <h2 id="explain-title">Why this forecast?</h2>
             <p className="muted small">
-              Store {target.store_nbr} · {target.family} · {formatDateWithWeekday(target.date)}
+              {storeLabel(target.store_nbr)} · {target.family} · {formatDateWithWeekday(target.date)}
             </p>
           </div>
           <button type="button" className="icon-btn" onClick={onClose} aria-label="Close explanation">
@@ -107,6 +109,16 @@ export default function ExplainDrawer({ target, onClose }) {
                     );
                   })}
                 </ul>
+              )}
+              {Array.isArray(data.global_importance) && data.global_importance.length > 0 && (
+                <>
+                  <h3 className="section-title">Most important inputs across all forecasts</h3>
+                  <ol className="small stack-4">
+                    {data.global_importance.slice(0, 5).map((f) => (
+                      <li key={f.feature}>{f.label || f.feature}</li>
+                    ))}
+                  </ol>
+                </>
               )}
             </>
           )}

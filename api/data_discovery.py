@@ -153,6 +153,32 @@ def read_discovery_file(path: str | Path) -> pd.DataFrame:
     return frame
 
 
+_MONTH_NAMES = r"(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*"
+_DATE_SHAPE = re.compile(
+    r"^\s*(?:"
+    r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?:[ tT].*)?"            # 2024-01-31, 2024/1/31 10:00
+    r"|\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}(?:[ tT].*)?"          # 31/01/2024, 1-31-24
+    r"|\d{8}"                                                # 20240131
+    r"|\d{1,2}[ -]?" + _MONTH_NAMES + r"[ ,-]*\d{2,4}.*"     # 31 Jan 2024
+    r"|" + _MONTH_NAMES + r"[ .-]*\d{1,2}(?:st|nd|rd|th)?[ ,-]*\d{2,4}.*"  # Jan 31, 2024
+    r"|\d{4}-\d{1,2}"                                        # 2024-01 (month period)
+    r")\s*$",
+    re.IGNORECASE,
+)
+
+
+def date_shape_rate(values: pd.Series) -> float:
+    """Share of values that have a real calendar-date shape.
+
+    pandas' mixed-format parser accepts short codes such as ``M1`` or ``T4``
+    as times/dates. Requiring a date shape prevents IDs being treated as dates.
+    """
+    text = values.dropna().astype(str).str.strip()
+    if text.empty:
+        return 0.0
+    return float(text.map(lambda v: bool(_DATE_SHAPE.match(v))).mean())
+
+
 def _infer_type(series: pd.Series) -> tuple[str, dict[str, float]]:
     """Infer a practical data type by scanning every non-null source value."""
     values = series.dropna()
@@ -175,7 +201,7 @@ def _infer_type(series: pd.Series) -> tuple[str, dict[str, float]]:
     # Numeric-looking identifiers (e.g. 10001, 10002) must not become dates.
     # Decimal amounts must not be parsed as nanosecond timestamps. Numeric
     # columns are numeric unless the source explicitly provides date objects.
-    if date_rate < 0.80 and time_only_rate <= 0.8 and numeric_rate <= 0.95:
+    if date_rate < 0.80 and time_only_rate <= 0.8 and numeric_rate <= 0.95 and date_shape_rate(sample) >= 0.80:
         try:
             parsed = pd.to_datetime(sample, errors="coerce", format="mixed", dayfirst=False)
         except (TypeError, ValueError):
@@ -424,19 +450,100 @@ HEADER_FIELDS: dict[str, tuple[str, ...]] = {
     "isprimarysupplier": ("boolean_flag",),
     "restockable": ("boolean_flag",),
     "promotionid": ("row_id",), "promotionname": ("event_description",),
+    "onpromotion": ("discount",), "onpromo": ("discount",), "promo": ("discount",),
+    "promotion": ("discount",), "ispromo": ("discount",), "promoflag": ("discount",),
     "inventoryid": ("row_id",), "pricerecordid": ("row_id",),
 }
+
+
+def _tokens(name: str) -> list[str]:
+    """Split a heading into lowercase word tokens (handles camelCase and symbols)."""
+    text = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", str(name))
+    text = re.sub(r"[^A-Za-z0-9]+", " ", text).lower()
+    return [token for token in text.split() if token]
+
+
+_ID_WORDS = {"id", "code", "no", "nbr", "num", "number", "key", "ref"}
+_STORE_WORDS = {"store", "outlet", "branch", "shop", "location", "loc", "warehouse", "site", "depot"}
+_PRODUCT_WORDS = {"sku", "item", "product", "prod", "article", "material", "barcode", "ean", "upc", "plu"}
+_QTY_WORDS = {"qty", "quantity", "units", "unit", "pcs", "pieces", "volume", "count"}
+_QTY_EXCLUDE = {"received", "ordered", "returned", "return", "accepted", "rejected", "change",
+                "onhand", "stock", "hand", "available", "minimum", "min", "moq", "reorder", "pack", "price", "cost"}
+
+
+def _token_fields(name: str) -> tuple[str, ...]:
+    """Flexible heading interpretation for names that are not exact aliases.
+
+    Returns candidate business fields; every candidate is still accepted only
+    after the complete column passes the field's value/type checks.
+    """
+    tokens = _tokens(name)
+    words = set(tokens)
+    if not words:
+        return ()
+    joined = "".join(tokens)
+    has_id = bool(words & _ID_WORDS)
+
+    if words & {"created", "updated", "registration", "birth", "expiry", "expires", "modified"}:
+        return ("record_created_date",)
+    if words & {"date", "dt", "day", "timestamp", "datetime"} or joined.endswith("date"):
+        return ("transaction_date",)
+    if "lead" in words and words & {"time", "days", "day"}:
+        return ("lead_time_days",)
+    if words & {"pack", "case", "carton"} and words & {"size", "qty", "quantity", "units"}:
+        return ("pack_size",)
+    if words & {"supplier", "vendor", "manufacturer"}:
+        return ("supplier_id",) if has_id else ("supplier_name",) if words & {"name", "title"} or len(words) == 1 else ()
+    if words & {"customer", "client", "cust", "buyer"}:
+        return ("customer_id",) if has_id else ("customer_name",) if "name" in words else ()
+    if words & {"order", "invoice", "bill", "receipt", "txn", "transaction", "basket"} and has_id:
+        return ("invoice_id",)
+    if words & {"stock", "onhand", "inventory", "soh", "balance", "available"} or {"on", "hand"} <= words:
+        if not has_id and not words & {"status", "date", "value"}:
+            return ("current_stock",)
+    if words & {"cost", "purchase", "buying", "landed", "cogs"} and not words & {"shipping", "delivery", "freight"}:
+        return ("unit_cost",)
+    if words & {"price", "mrp", "rate", "selling", "sp"}:
+        return ("unit_price",)
+    if words & {"revenue", "turnover", "gmv", "amount"} or {"net", "sales"} <= words or {"gross", "sales"} <= words or {"sales", "value"} <= words:
+        return ("revenue",)
+    if words & _QTY_WORDS and not words & _QTY_EXCLUDE and not has_id:
+        return ("quantity_sold",)
+    if words & {"sold"} and not has_id:
+        return ("quantity_sold",)
+    if words & _STORE_WORDS:
+        if has_id:
+            return ("store_id",)
+        if words & {"name", "title"}:
+            return ("store_name",)
+        return ("store_id",)
+    if words & _PRODUCT_WORDS:
+        if words & {"name", "description", "desc", "title"}:
+            return ("product_name",)
+        if has_id or words & {"sku", "barcode", "ean", "upc", "plu"} or len(words) == 1:
+            return ("product_id",)
+    if words & {"category", "dept", "department", "family", "group", "segment", "class", "subcategory"}:
+        return ("category",)
+    if words & {"discount", "promo", "promotion", "offer"}:
+        return ("discount",)
+    if words == {"sales"} or words == {"total", "sales"}:
+        return ("sales_measure",)
+    return ()
 
 
 def _header_hint(name: str, series: pd.Series, inferred_type: str) -> list[dict[str, Any]]:
     """Return a header-assisted candidate only when values support its type."""
     key = normalize_name(name)
     fields = HEADER_FIELDS.get(key, ())
+    token_based = False
+    if not fields:
+        fields = _token_fields(name)
+        token_based = True
     if not fields:
         return []
     allowed_types = {
         "transaction_date": {"date", "datetime"}, "record_created_date": {"date", "datetime"},
-        "product_id": {"text", "identifier", "integer"}, "store_id": {"text", "identifier", "integer"},
+        "product_id": {"text", "identifier", "integer"}, "store_id": {"text", "identifier", "integer", "boolean"},
         "supplier_id": {"text", "identifier", "integer"}, "customer_id": {"text", "identifier", "integer"},
         "invoice_id": {"text", "identifier", "integer"}, "row_id": {"text", "identifier", "integer"},
         "product_name": {"text"}, "customer_name": {"text"}, "category": {"text"}, "supplier_name": {"text"},
@@ -466,6 +573,7 @@ def _header_hint(name: str, series: pd.Series, inferred_type: str) -> list[dict[
         "unit_cost": {"integer", "number"}, "lead_time_days": {"integer", "number"},
         "pack_size": {"integer", "number"}, "discount": {"integer", "number"},
         "minimum_order_quantity": {"integer", "number"}, "boolean_flag": {"boolean", "text", "integer"},
+        "sales_measure": {"integer", "number"}, "store_name": {"text"},
         "other_attribute": {"integer", "number", "text"},
     }
     candidates = []
@@ -477,9 +585,9 @@ def _header_hint(name: str, series: pd.Series, inferred_type: str) -> list[dict[
             continue
         # Reject columns whose apparent type is mostly malformed.
         if field in {"transaction_date", "record_created_date"}:
-            if len(values) == 0 or pd.to_datetime(values, errors="coerce", format="mixed").notna().mean() < 0.90:
+            if len(values) == 0 or date_shape_rate(values) < 0.90 or pd.to_datetime(values, errors="coerce", format="mixed").notna().mean() < 0.90:
                 continue
-        if field in {"quantity_sold", "current_stock", "revenue", "unit_price", "unit_cost", "lead_time_days", "pack_size", "discount", "minimum_order_quantity"}:
+        if field in {"quantity_sold", "current_stock", "revenue", "unit_price", "unit_cost", "lead_time_days", "pack_size", "discount", "minimum_order_quantity", "sales_measure"}:
             numeric = pd.to_numeric(values.str.replace(r"[,₹$€£%]", "", regex=True), errors="coerce")
             if numeric.notna().mean() < 0.95:
                 continue
@@ -489,15 +597,25 @@ def _header_hint(name: str, series: pd.Series, inferred_type: str) -> list[dict[
             # A valid branch/supplier foreign key can repeat the same value
             # throughout a small or single-location dataset. Uniqueness is a
             # relationship/cardinality question, not a semantic-name test.
-            if values.empty or values.str.len().median() < 2:
+            if values.empty:
+                continue
+            if inferred_type in {"integer", "boolean"}:
+                # Small positive integers (store 1, 2, 3) are valid keys.
+                numbers = pd.to_numeric(values, errors="coerce")
+                if numbers.isna().any() or (numbers <= 0).any():
+                    continue
+            elif values.str.len().median() < 2:
                 continue
         if field == "boolean_flag":
             if values.str.casefold().isin({"true", "false", "yes", "no", "y", "n", "0", "1", "active", "inactive"}).mean() < 0.90:
                 continue
         candidates.append({
             "field": field, "label": FIELD_LABELS.get(field, field.replace("_", " ").title()),
-            "confidence": 0.94,
-            "evidence": ["column heading is a semantic hint", "complete-column values passed the required type and consistency checks"],
+            "confidence": 0.86 if token_based else 0.94,
+            "evidence": [
+                "column heading words suggest this meaning" if token_based else "column heading is a semantic hint",
+                "complete-column values passed the required type and consistency checks",
+            ],
             "requires_confirmation": False,
         })
     return candidates
@@ -533,6 +651,16 @@ def _role_candidates_from_schema(profile: dict[str, Any], frame: pd.DataFrame | 
         {"role": role, "confidence": confidence, "status": "suggested"}
         for role, required, confidence in signatures if required.issubset(available)
     ]
+
+    # A flat, dated sales export (date + product + sold quantity/revenue) is a
+    # sales-history fact table even when it also carries stock or price
+    # columns. Order-line tables (with an order/invoice key) are excluded so
+    # normalized order data is still integrated through approved joins.
+    has_product = bool({"product_id", "product_name", "category", "product_family"} & available)
+    has_measure = bool({"quantity_sold", "revenue", "sales_measure"} & available)
+    movement_like = bool({"quantity_change", "received_quantity", "return_quantity", "ordered_quantity"} & available)
+    if "transaction_date" in available and has_product and has_measure and "invoice_id" not in available and not movement_like:
+        found.append({"role": "sales_history", "confidence": 0.995, "status": "suggested"})
 
     # Operational ledgers have distinct roles so downstream features can
     # consume them deliberately instead of leaving them indistinguishable as
@@ -927,6 +1055,12 @@ def _relationship_candidates(file_profiles: list[dict[str, Any]], frames: list[p
             "refund_amount", "shipping_cost", "payment_terms_days", "target_stock_days",
             "shelf_life_days", "reorder_point", "tax_rate", "tax_amount", "discount_amount",
         }
+        # A validated key meaning that ranks first wins over a value-only
+        # "category" guess: a foreign key to a small dimension (3 suppliers,
+        # 2 branches) naturally has a repeated, category-like value domain.
+        top = candidates[0] if candidates else None
+        if top and top.get("field") in key_fields and top.get("confidence", 0) >= 0.85:
+            return True
         if any(item.get("field") in non_key_semantics and item.get("confidence", 0) >= 0.70 for item in candidates):
             return False
         if meanings.intersection(key_fields):

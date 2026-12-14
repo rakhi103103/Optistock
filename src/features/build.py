@@ -11,9 +11,17 @@ def add_calendar_features(df):
     return out
 
 
-def add_history_features(df):
+def add_history_features(df, extended=False):
+    """Lagged demand features that never look inside the forecast horizon.
+
+    Base features (always): lag_21, lag_28, roll_mean_28 (shifted 16 days).
+    Extended features (business pipeline only, each still >= 16 days old):
+      roll_mean_7  - mean of the 7 days ending 16 days earlier
+      dow_mean_4w  - mean of the same weekday 21/28/35/42 days earlier
+      lag_364      - same weekday one year earlier (only when history allows)
+    """
     out = df.copy()
-    out["series"] = out["store_nbr"].astype(str) + "_" + out["family"]
+    out["series"] = out["store_nbr"].astype(str) + "_" + out["family"].astype(str)
 
     # one column per store-family, one row per calendar day (missing days become empty)
     wide = out.pivot(index="date", columns="series", values="sales")
@@ -25,9 +33,20 @@ def add_history_features(df):
         "lag_28": wide.shift(28),
         "roll_mean_28": wide.rolling(28, min_periods=14).mean().shift(HORIZON),
     }
+    if extended:
+        feats["roll_mean_7"] = wide.rolling(7, min_periods=4).mean().shift(HORIZON)
+        feats["dow_mean_4w"] = (
+            pd.concat([wide.shift(k) for k in (21, 28, 35, 42)]).groupby(level=0).mean()
+        )
+        if len(wide) > 400:
+            feats["lag_364"] = wide.shift(364)
+
     n_rows = len(out)
     for name, w in feats.items():
-        long = w.stack().rename(name).reset_index()
+        w = w.copy()
+        w.index.name = "date"
+        w.columns.name = "series"
+        long = w.stack(future_stack=True).dropna().rename(name).reset_index()
         out = out.merge(long, on=["date", "series"], how="left")
     assert len(out) == n_rows, "a merge changed the number of rows"
     return out.drop(columns="series")
