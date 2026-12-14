@@ -1,6 +1,0 @@
-store_id,store_name,city,state,store_type
-ST-MUM-01,OptiMart Andheri,Mumbai,Maharashtra,Flagship
-ST-PUN-02,OptiMart Kothrud,Pune,Maharashtra,Standard
-ST-BLR-03,OptiMart Koramangala,Bengaluru,Karnataka,Flagship
-ST-DEL-04,OptiMart Saket,Delhi,Delhi,Standard
-ST-HYD-05,OptiMart Madhapur,Hyderabad,Telangana,Express

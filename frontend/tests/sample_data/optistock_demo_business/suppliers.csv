@@ -1,7 +1,0 @@
-supplier_id,supplier_name,email,phone,city
-SUP-01,Ambrane Distribution Pvt Ltd,orders@ambrane-dist.example.in,+91 22 4000 1001,Mumbai
-SUP-02,boAt Trade Partners,supply@boat-partners.example.in,+91 22 4000 1002,Mumbai
-SUP-03,Portronics Wholesale,sales@portronics-wh.example.in,+91 11 4000 1003,Delhi
-SUP-04,Mi Accessories India,b2b@mi-acc.example.in,+91 80 4000 1004,Bengaluru
-SUP-05,Zebronics Supply Co,trade@zeb-supply.example.in,+91 44 4000 1005,Chennai
-SUP-06,Generic Cables & Co,hello@generic-cables.example.in,+91 40 4000 1006,Hyderabad

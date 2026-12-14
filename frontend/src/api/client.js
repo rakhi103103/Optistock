@@ -156,11 +156,17 @@ async function fetchRequest({ method, path, query, body, timeoutMs = 30000 }) {
 
     const text = await response.text().catch(() => '');
     const data = parseJson(text);
+    const contentType = response.headers.get('content-type') || '';
 
-    // The dev-server proxy answers 500/502/504 with a non-JSON body when the
-    // backend is not running; report that as a connection problem.
-    if (response.status >= 500 && (data === null || typeof data !== 'object')) {
-      return { status: 0, data: { message: connectionMessage() } };
+    // The OptiStock API always answers with JSON (or nothing for 204). A web
+    // page or an empty 404/5xx means the request reached something that is not
+    // the backend: a misconfigured address, or a proxy whose backend is down.
+    if (
+      contentType.includes('text/html') ||
+      (data === null && text.trim() !== '' ) ||
+      (data === null && (response.status === 404 || response.status >= 500))
+    ) {
+      return { status: 0, data: { message: connectionMessage(response.status) } };
     }
 
     return {
@@ -187,9 +193,9 @@ async function fetchRequest({ method, path, query, body, timeoutMs = 30000 }) {
 }
 
 
-function connectionMessage() {
-  const target = API_BASE_URL.startsWith('/') ? 'the OptiStock backend (http://127.0.0.1:8000)' : API_BASE_URL;
-  return `Cannot reach ${target}. Make sure the backend is running (uvicorn api.main:app --reload --port 8000) and check its terminal for a startup error, then try again.`;
+function connectionMessage(status) {
+  const reached = status ? ` (the address answered with HTTP ${status}, but not from OptiStock)` : '';
+  return `Cannot reach the OptiStock backend at ${API_BASE_URL}${reached}. Make sure the backend is running (uvicorn api.main:app --reload --port 8000) and check its terminal for a startup error. If you set VITE_API_BASE_URL in frontend/.env.local, check that it ends in /api.`;
 }
 
 

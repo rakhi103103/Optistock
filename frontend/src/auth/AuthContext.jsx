@@ -239,7 +239,11 @@ export function AuthProvider({ children }) {
           endSession();
         }
       } catch (error) {
-        console.error('Session restoration failed:', error);
+        // An expired or old session (401) is normal after an update or a day
+        // away; the unauthorized handler sends the user to the login page.
+        if (error?.status !== 401) {
+          console.warn('Session restoration failed:', error);
+        }
 
         // Keep the cached session during temporary server/network errors.
         // A 401 response is handled by the unauthorized handler.

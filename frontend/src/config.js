@@ -2,9 +2,21 @@
 // Vite needs the VITE_ prefix; the rest of each name is as written in the brief.
 const env = import.meta.env;
 
-// Unset in development → '/api' on the dev server, proxied to the backend by
-// vite.config.js. A deployed frontend must set VITE_API_BASE_URL.
-export const API_BASE_URL = (env.VITE_API_BASE_URL || (env.DEV ? '/api' : 'http://localhost:8000/api')).replace(/\/+$/, '');
+// Where the backend API lives.
+// - VITE_API_BASE_URL set → used as is (a deployed frontend must set it).
+// - Unset in development → the backend on port 8000 of the same host the page
+//   was opened from (localhost stays localhost, 127.0.0.1 stays 127.0.0.1),
+//   so it works without any .env.local file or proxy.
+function defaultApiBase() {
+  if (typeof window !== 'undefined' && window.location && window.location.hostname) {
+    const protocol = window.location.protocol === 'https:' ? 'https:' : 'http:';
+    const host = window.location.hostname.includes(':') ? `[${window.location.hostname}]` : window.location.hostname;
+    return `${protocol}//${host}:8000/api`;
+  }
+  return 'http://localhost:8000/api';
+}
+
+export const API_BASE_URL = (env.VITE_API_BASE_URL || defaultApiBase()).replace(/\/+$/, '');
 // Mock mode is strictly opt-in. A deployment without VITE_USE_MOCK talks to
 // the real backend; it never silently shows demo data.
 export const USE_MOCK = String(env.VITE_USE_MOCK ?? 'false').toLowerCase() === 'true';
