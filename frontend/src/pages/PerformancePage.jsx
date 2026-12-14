@@ -17,6 +17,12 @@ const FEATURE_NAMES = {
   weekday: 'Day of week', month: 'Month', day_of_month: 'Day of month', store_code: 'Store', family_code: 'Product',
   onpromotion: 'Promotion', current_price: 'Selling price', price_ratio: 'Price vs usual price', unit_cost: 'Unit cost',
   pack_size: 'Pack size', product_category_code: 'Category', is_national_holiday: 'Holiday',
+  horizon: 'Days ahead', rm7_o: 'Last 7 days average', rm28_o: 'Last 28 days average', rm91_o: 'Last 91 days average',
+  nz28_o: 'Share of days with a sale', lag_dow_o: 'Same weekday, latest week', dow4_o: 'Same weekday, last 4 weeks',
+  product_rm28_o: 'Product level across stores', store_rm28_o: 'Store level', expanding_mean: 'Long-run average',
+  roll_mean_56: '56-day average (16+ days ago)', roll_mean_91: '91-day average (16+ days ago)',
+  nonzero_rate_28: 'Sale frequency (16+ days ago)', product_level_28: 'Product level (16+ days ago)',
+  store_level_28: 'Store level (16+ days ago)', category_level_28: 'Category level (16+ days ago)',
 };
 
 export default function PerformancePage() {
@@ -50,10 +56,12 @@ export default function PerformancePage() {
 function PerformanceBody({ data }) {
   const s = data.summary || {};
   const series = Array.isArray(data.series) ? data.series : [];
-  const byFamily = (Array.isArray(data.by_family) ? data.by_family : []).filter((f) => !isNil(f.wape)).sort((a, b) => b.wape - a.wape);
+  const allFamilies = (Array.isArray(data.by_family) ? data.by_family : []).filter((f) => !isNil(f.wape)).sort((a, b) => b.wape - a.wape);
+  const byFamily = allFamilies.slice(0, 15);
   const better = !isNil(s.improvement_pct) && s.improvement_pct > 0;
   const importance = Array.isArray(data.feature_importance) ? data.feature_importance : [];
   const q = data.data_quality || {};
+  const sparse = !isNil(s.noise_floor_wape) && !isNil(s.mean_daily_units_per_series) && s.mean_daily_units_per_series < 1.5;
   const c = { actual: token('--color-primary'), forecast: token('--color-forecast'), baseline: token('--color-baseline'), grid: token('--color-border'), high: token('--color-high'), medium: token('--color-medium') };
 
   return (
@@ -61,7 +69,7 @@ function PerformanceBody({ data }) {
       <section className="kpi-grid" aria-label="Accuracy summary">
         <KpiCard label="Model MAE" value={formatNumber(s.mae, 2)} sub="per product, store and day" />
         <KpiCard label="Model WAPE" value={formatPct(s.wape)} sub="error as % of sales" />
-        <KpiCard label="Baseline MAE" value={formatNumber(s.baseline_mae, 2)} sub="28-day average rule" />
+        <KpiCard label="Baseline MAE" value={formatNumber(s.baseline_mae, 2)} sub="last-28-day average rule" />
         <KpiCard label="Baseline WAPE" value={formatPct(s.baseline_wape)} sub="simple rule" />
         <KpiCard
           label="Improvement"
@@ -70,7 +78,31 @@ function PerformanceBody({ data }) {
           changeTone={better ? 'good' : 'bad'}
         />
         <KpiCard label="Test period" value={<span className="kpi-value-small">{formatDate(s.test_start)} – {formatDate(s.test_end)}</span>} sub={`${series.length} days`} />
+        {!isNil(s.period_wape) && (
+          <KpiCard
+            label="16-day demand error"
+            value={formatPct(s.period_wape)}
+            sub={`Baseline ${formatPct(s.baseline_period_wape)} · total per product & store`}
+            tooltip="Error of each product/store's total demand over the 16 test days. This is what reorder quantities depend on."
+          />
+        )}
       </section>
+
+      {sparse && (
+        <section className="card help-card">
+          <h2 className="section-title"><Icon name="info" /> Why daily error is high for your data</h2>
+          <p>
+            Your products sell about <strong>{formatNumber(s.mean_daily_units_per_series, 2)} units per product, store and day</strong>.
+            At that level most days are 0 or 1 sale, so day-by-day error is dominated by chance. Even a perfect forecast of the true
+            demand rate would score a daily WAPE of about <strong>{formatPct(s.noise_floor_wape)}</strong>. The model's {formatPct(s.wape)} should be judged against that limit, not against 0%.
+          </p>
+          <p>
+            For stock decisions the total over a period matters more: over 16 days the model's demand error is <strong>{formatPct(s.period_wape)}</strong>
+            {' '}versus {formatPct(s.baseline_period_wape)} for the simple rule. More history (a year or more) and forecasting at a higher level
+            (for example product category) give the model more signal to learn from.
+          </p>
+        </section>
+      )}
 
       <section className="card help-card">
         <h2 className="section-title">
@@ -155,6 +187,7 @@ function PerformanceBody({ data }) {
             <li>Zero-sales days filled: {formatNumber(q.zero_filled_days)}</li>
             {!isNil(s.band_coverage_pct) && <li>Forecast band captured {formatPct(s.band_coverage_pct)} of test-day actuals</li>}
             <li>Measure: {data.sales_measure === 'revenue' ? 'revenue' : 'units sold'}</li>
+            {s.model_configuration && <li>Configuration chosen on validation data: {s.model_configuration.replaceAll('_', ' ')}{s.slow_mover_rule ? ' + slow-mover rule' : ''}</li>}
           </ul>
           {(data.warnings || []).length > 0 && <p className="small muted">{data.warnings.join(' ')}</p>}
         </section>
@@ -162,7 +195,7 @@ function PerformanceBody({ data }) {
 
       {byFamily.length > 0 && (
         <section className="card">
-          <h2 className="section-title">Error (WAPE) by product family, worst first</h2>
+          <h2 className="section-title">Error (WAPE) by product family, worst first{allFamilies.length > byFamily.length ? ` (15 of ${allFamilies.length})` : ''}</h2>
           <figure className="chart">
             <div style={{ width: '100%', height: Math.max(160, byFamily.length * 30) }} aria-hidden="true">
               <ResponsiveContainer>
@@ -177,8 +210,8 @@ function PerformanceBody({ data }) {
             </div>
             <figcaption>
               <ChartAlternative
-                summary={`Hardest to forecast: ${byFamily[0].family} (${formatPct(byFamily[0].wape)}). Easiest: ${byFamily[byFamily.length - 1].family} (${formatPct(byFamily[byFamily.length - 1].wape)}).`}
-                rows={byFamily}
+                summary={`Hardest to forecast: ${allFamilies[0].family} (${formatPct(allFamilies[0].wape)}). Easiest: ${allFamilies[allFamilies.length - 1].family} (${formatPct(allFamilies[allFamilies.length - 1].wape)}).`}
+                rows={allFamilies}
                 columns={[
                   { key: 'family', label: 'Product family' },
                   { key: 'wape', label: 'WAPE', numeric: true, render: (r) => formatPct(r.wape) },

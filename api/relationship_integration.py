@@ -1544,6 +1544,28 @@ def catalogue_product_maps(batch, uploads, sales_upload) -> dict[str, Any] | Non
     return result
 
 
+def catalogue_family_lookup_for_batch(db, user, dataset_id) -> dict[str, str]:
+    """product-key (casefold) -> family name from a batch's product catalogue."""
+    from api.saas import Upload
+
+    catalogue = db.query(Upload).filter(
+        Upload.business_id == user.business_id,
+        Upload.dataset_id == dataset_id,
+        Upload.file_role == "products",
+    ).first()
+    if catalogue is None:
+        return {}
+    try:
+        raw, sidecar = _read_table(catalogue)
+        meanings = _semantic_columns(raw, sidecar, catalogue.file_name)
+        id_col = _pick(meanings, "product_id")
+        if not id_col:
+            return {}
+        return _family_lookup(raw, id_col, _pick(meanings, "product_name"))
+    except Exception:
+        return {}
+
+
 def sync_products_inventory_only(db, user, batch, uploads) -> dict[str, Any] | None:
     """Synchronize product/inventory tables without requiring sales history."""
     from api.saas import sync_inventory_snapshot

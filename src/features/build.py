@@ -38,6 +38,12 @@ def add_history_features(df, extended=False):
         feats["dow_mean_4w"] = (
             pd.concat([wide.shift(k) for k in (21, 28, 35, 42)]).groupby(level=0).mean()
         )
+        feats["roll_mean_56"] = wide.rolling(56, min_periods=21).mean().shift(HORIZON)
+        if len(wide) > 120:
+            feats["roll_mean_91"] = wide.rolling(91, min_periods=45).mean().shift(HORIZON)
+        feats["expanding_mean"] = wide.expanding(min_periods=14).mean().shift(HORIZON)
+        sold = (wide > 0).astype(float).where(wide.notna())
+        feats["nonzero_rate_28"] = sold.rolling(28, min_periods=14).mean().shift(HORIZON)
         if len(wide) > 400:
             feats["lag_364"] = wide.shift(364)
 

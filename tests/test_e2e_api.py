@@ -401,3 +401,121 @@ def test_two_year_demo_business_sales_catalogue_inventory_suppliers():
     assert perf["history_days"] >= 700 and perf["improvement_pct"] > 0, perf
     assert out["/api/suppliers"]["total_items"] == 6
     log(f"demo business: performance {perf['wape']}% vs baseline {perf['baseline_wape']}%; kpis {kpis}")
+
+
+def _sparse_sales(end, days=70, stores=4, products=25, seed=3):
+    import numpy as np
+    import pandas as pd
+    rng = np.random.default_rng(seed)
+    dates = pd.date_range(end=end, periods=days)
+    rows = []
+    for s in range(stores):
+        for p in range(products):
+            lam = rng.lognormal(-1.6, 0.9)
+            for d, q in zip(dates, rng.poisson(lam * (1.3 if True else 1), len(dates))):
+                if q:
+                    rows.append({"sale_date": d.strftime("%Y-%m-%d"), "branch_code": f"BR-{s + 1:02d}",
+                                 "item_code": f"ITEM-{p:03d}", "units_sold": int(q)})
+    return pd.DataFrame(rows)
+
+
+def test_excel_upload_stale_data_forecast_from_today_and_append():
+    import pandas as pd
+    from api.forecast_service import today as utc_today
+
+    headers = register("stale@example.com", "Stale Data Co")
+    end = utc_today() - pd.Timedelta(days=30)
+    sales = _sparse_sales(end)
+    stock = sales[["branch_code", "item_code"]].drop_duplicates().assign(on_hand=7)
+    # Excel workbook upload (not CSV).
+    payload = []
+    for name, frame in {"sales.xlsx": sales, "stock.xlsx": stock}.items():
+        buffer = io.BytesIO()
+        frame.to_excel(buffer, index=False)
+        payload.append(("files", (name, buffer.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")))
+    response = client.post("/api/upload/folder", headers=headers, files=payload, data={"country_code": "IN", "city": ""})
+    assert response.status_code == 200, response.text
+    dataset_id = response.json()["dataset_id"]
+    discovery = client.post(f"/api/upload/dataset/{dataset_id}/discover", headers=headers).json()
+    confirmed, processed = confirm_and_process(headers, dataset_id, discovery)
+    assert confirmed.status_code == 200 and processed.status_code == 200, (confirmed.text, processed and processed.text)
+
+    last = client.get("/api/business/forecast", headers=headers, params={"horizon": 14}).json()
+    assert last["start"] == "last_record" and last["freshness"]["is_stale"]
+    assert last["forecast_start"] == (end + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+    now = client.get("/api/business/forecast", headers=headers, params={"horizon": 14, "start": "today"})
+    assert now.status_code == 200, now.text
+    now = now.json()
+    assert now["forecast_start"] == utc_today().strftime("%Y-%m-%d") and len(now["points"]) == 14
+    assert len(now["gap_points"]) == 29, len(now["gap_points"])  # days strictly between last record and today
+    assert all(p["upper_bound"] >= p["forecast_sales"] >= p["lower_bound"] for p in now["points"])
+    perf = client.get("/api/business/performance", headers=headers).json()["summary"]
+    assert perf["period_wape"] is not None and perf["noise_floor_wape"] is not None, perf
+
+    # What-If for a product without a stock record still returns demand results.
+    filters = client.get("/api/business/filters", headers=headers).json()
+    store = filters["default_store_nbr"]
+    inventory = client.get("/api/business/inventory", headers=headers).json()
+    item = next(i for i in inventory if i["store_nbr"] == store)
+    risk_before = client.get("/api/inventory/risk", headers=headers, params={"family": item["family"], "store_nbr": store}).json()["items"][0]
+    moved = client.post("/api/business/stock-movement", headers=headers, json={
+        "inventory_id": item["id"], "movement_type": "adjustment", "quantity": 500, "note": "count"})
+    assert moved.status_code == 200, moved.text
+    risk_after = client.get("/api/inventory/risk", headers=headers, params={"family": item["family"], "store_nbr": store}).json()["items"][0]
+    assert risk_after["current_stock"] == 500 and risk_after["overstock_risk"] >= risk_before["overstock_risk"]
+    sold = set(filters["families_by_store"][str(store)])
+    client.post("/api/business/inventory", headers=headers, json={"store_nbr": store, "family": "Unlisted Gadget", "current_stock": 3})
+    no_stock = [f for f in sold if f not in {i["family"] for i in inventory if i["store_nbr"] == store}]
+    if no_stock:
+        whatif = client.post("/api/what-if", headers=headers, json={"store_nbr": store, "family": no_stock[0], "horizon_days": 7})
+        assert whatif.status_code == 200 and whatif.json()["inventory_available"] is False, whatif.text
+
+    # Append newer sales (up to today) to the existing history.
+    newer = _sparse_sales(utc_today() - pd.Timedelta(days=1), days=29, seed=4)
+    dataset_id, discovery = upload_dataset(headers, {"sales_update.csv": newer})
+    plans = [initial_plan(profile) for profile in discovery["files"]]
+    body = {"files": plans, "relationship_decisions": [
+        {"candidate_index": i, "decision": "approve"} for i, _ in enumerate(discovery.get("relationships", []))]}
+    assert client.post(f"/api/upload/dataset/{dataset_id}/confirm", headers=headers, json=body).status_code == 200
+    appended = client.post(f"/api/upload/dataset/{dataset_id}/process", headers=headers, params={"mode": "append"})
+    assert appended.status_code == 200, appended.text
+    merge = appended.json()["history_merge"]
+    assert merge["status"] == "appended" and merge["history_end"] == (utc_today() - pd.Timedelta(days=1)).strftime("%Y-%m-%d"), merge
+    fresh = client.get("/api/business/forecast", headers=headers, params={"horizon": 7}).json()
+    assert fresh["freshness"]["is_stale"] is False and fresh["data_quality"]["calendar_days"] >= 99, fresh["data_quality"]
+    log(f"excel + stale + append: OK (history now {merge['history_start']} – {merge['history_end']})")
+
+
+def test_supermarket_two_years_ten_days_old():
+    """Two-year supermarket chain whose newest sales record is 10 days before today."""
+    import pandas as pd
+    from api.forecast_service import today as utc_today
+    from tests.generate_supermarket import build
+
+    headers = register("supermarket@example.com", "FreshKart")
+    end = utc_today() - pd.Timedelta(days=10)
+    dataset_id, discovery = upload_dataset(headers, build(end.strftime("%Y-%m-%d")))
+    roles = {p["file_name"]: (p["role_candidates"][0]["role"] if p["role_candidates"] else None) for p in discovery["files"]}
+    assert roles["product_suppliers.csv"] == "product_supplier" and roles["stores.csv"] == "store_info", roles
+    confirmed, processed = confirm_and_process(headers, dataset_id, discovery)
+    assert confirmed.status_code == 200 and processed.status_code == 200, (confirmed.text, processed and processed.text)
+    assert processed.json()["supplier_sync"]["product_links_saved"] == 68
+
+    dashboard = client.get("/api/business/dashboard", headers=headers).json()
+    freshness = dashboard["freshness"]
+    assert freshness["days_since_latest_record"] == 10 and freshness["forecast_from_today_recommended"] and not freshness["is_stale"]
+    today_fc = client.get("/api/business/forecast", headers=headers, params={"horizon": 14, "start": "today"}).json()
+    assert today_fc["forecast_start"] == utc_today().strftime("%Y-%m-%d") and len(today_fc["gap_points"]) == 9
+    assert len(today_fc["points"]) == 14 and today_fc["total_forecast"] > 0
+
+    out = check_all_modules(headers, label="supermarket")
+    perf = out["performance"]["summary"]
+    assert perf["improvement_pct"] > 0 and perf["period_wape"] < perf["baseline_period_wape"], perf
+    risk = client.get("/api/inventory/risk", headers=headers, params={"page_size": 1}).json()["items"][0]
+    assert risk["expected_stockout_date"] is None or risk["expected_stockout_date"] >= utc_today().strftime("%Y-%m-%d"), risk
+    inventory = out["/api/business/inventory"]
+    assert len(inventory) == 340 and all(i["lead_time_days"] and i["supplier_name"] for i in inventory)
+    kpis = out["metrics"]["kpis"]
+    assert kpis["items_without_sales_history"] == 0 and kpis["stockout_risk_items"] > 0 and kpis["dead_stock_items"] > 0, kpis
+    assert out["what_if_status"] == 200
+    log(f"supermarket 10 days old: WAPE {perf['wape']}% vs {perf['baseline_wape']}%, 16-day {perf['period_wape']}% vs {perf['baseline_period_wape']}%")

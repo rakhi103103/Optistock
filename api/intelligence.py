@@ -274,27 +274,47 @@ def inventory_horizon(settings):
 
 def get_forecast_for_inventory(db, upload, data, horizon):
     """Unit-demand forecast rows from the shared forecast run."""
-    from api.forecast_service import ForecastUnavailable, forecast_frame, get_forecast_run
+    from api.forecast_service import ForecastUnavailable, forecast_frame, get_forecast_run, operational_start
 
     require_unit_sales(data)
     try:
         run = get_forecast_run(db, upload)
     except ForecastUnavailable as error:
         fail(422, str(error))
-    forecast = forecast_frame(run, horizon)
+    forecast = forecast_frame(run, horizon, start=operational_start(run))
     if forecast.empty:
         fail(422, "The ML model returned no forecast records.")
     return forecast
 
 
+class ForecastSeries:
+    """Sorted dates and non-negative daily predictions for one store/product."""
+    __slots__ = ("dates", "values")
+
+    def __init__(self, dates, values):
+        self.dates = dates
+        self.values = values
+
+
 def index_forecast(forecast):
-    """(store_nbr, family) -> forecast rows, built once per request."""
+    """(store_nbr, family) -> ForecastSeries, built once per request."""
     if isinstance(forecast, dict):
         return forecast
-    return {
-        (int(store), str(product)): group
-        for (store, product), group in forecast.groupby(["store_nbr", "family"], sort=False)
-    }
+    frame = forecast.sort_values(["store_nbr", "family", "date"])
+    values = pd.to_numeric(frame["predicted_sales"], errors="coerce").fillna(0).clip(lower=0).to_numpy(dtype=float)
+    dates = pd.to_datetime(frame["date"]).dt.date.to_numpy()
+    keys = list(zip(frame["store_nbr"].astype(int), frame["family"].astype(str)))
+    index = {}
+    start = 0
+    for position in range(1, len(keys) + 1):
+        if position == len(keys) or keys[position] != keys[start]:
+            index[keys[start]] = ForecastSeries(dates[start:position], values[start:position])
+            start = position
+    return index
+
+
+def _logistic(x):
+    return 100 / (1 + np.exp(-np.clip(x, -60, 60)))
 
 
 def _risk_score(value):
@@ -311,30 +331,18 @@ def _risk_level(stockout_score, overstock_score):
 
 
 def inventory_risk(item, forecast, safety_days, lead_time):
-    if isinstance(forecast, dict):
-        selected = forecast.get((int(item.store_nbr), str(item.family)))
-        if selected is None:
-            return None
-        selected = selected.sort_values("date").copy()
-    else:
-        selected = forecast[
-            (forecast["store_nbr"] == item.store_nbr)
-            & (forecast["family"].astype(str) == str(item.family))
-        ].sort_values("date").copy()
-    if selected.empty:
+    series = index_forecast(forecast).get((int(item.store_nbr), str(item.family))) if not isinstance(forecast, dict) \
+        else forecast.get((int(item.store_nbr), str(item.family)))
+    if series is None or len(series.values) == 0:
         return None
-
-    selected["predicted_sales"] = pd.to_numeric(
-        selected["predicted_sales"], errors="coerce"
-    ).fillna(0).clip(lower=0)
-    daily = selected["predicted_sales"].tolist()
+    daily = series.values
     available_days = len(daily)
     effective_lead = int(item.lead_time_days or lead_time or 7)
     safety_days = max(0.0, float(safety_days or 0))
     current_stock = max(0.0, float(item.current_stock or 0))
-    average_daily_demand = float(np.mean(daily)) if daily else 0.0
+    average_daily_demand = float(np.mean(daily)) if available_days else 0.0
     covered_days = min(effective_lead, available_days)
-    expected_demand = float(sum(daily[:covered_days]))
+    expected_demand = float(np.sum(daily[:covered_days]))
     safety_stock = average_daily_demand * safety_days
     days_remaining = (
         current_stock / average_daily_demand
@@ -351,8 +359,8 @@ def inventory_risk(item, forecast, safety_days, lead_time):
         overstock_score = 100 if current_stock > 0 else 0
     else:
         cover = days_remaining or 0.0
-        stockout_score = _risk_score(100 / (1 + np.exp(-((effective_lead + safety_days - cover) / 2.0))))
-        overstock_score = _risk_score(100 / (1 + np.exp(-((cover - 30.0) / 5.0))))
+        stockout_score = _risk_score(_logistic((effective_lead + safety_days - cover) / 2.0))
+        overstock_score = _risk_score(_logistic((cover - 30.0) / 5.0))
 
     risk = _risk_level(stockout_score, overstock_score)
     stockout_risk_level = (
@@ -361,20 +369,20 @@ def inventory_risk(item, forecast, safety_days, lead_time):
         else "low"
     )
     stockout_date = None
-    if current_stock <= 0 and daily:
-        stockout_date = pd.to_datetime(selected.iloc[0]["date"]).date()
+    if current_stock <= 0 and available_days:
+        stockout_date = series.dates[0]
     elif current_stock > 0:
         cumulative = np.cumsum(daily)
         hit = np.flatnonzero(cumulative >= current_stock)
         if len(hit):
-            stockout_date = pd.to_datetime(selected.iloc[int(hit[0])]["date"]).date()
+            stockout_date = series.dates[int(hit[0])]
 
     reorder_date = (
         stockout_date - timedelta(days=effective_lead)
         if stockout_date is not None else None
     )
-    if reorder_date is not None and reorder_date < pd.to_datetime(selected.iloc[0]["date"]).date():
-        reorder_date = pd.to_datetime(selected.iloc[0]["date"]).date()
+    if reorder_date is not None and reorder_date < series.dates[0]:
+        reorder_date = series.dates[0]
 
     reason_parts = []
     if days_remaining is None:
@@ -418,12 +426,15 @@ def inventory_risk(item, forecast, safety_days, lead_time):
 
 def create_alert(
     db, business_id, key, alert_type, severity, title, message,
-    store_nbr=None, family=None
+    store_nbr=None, family=None, existing_by_key=None
 ):
-    existing = db.query(Alert).filter(
-        Alert.business_id == business_id,
-        Alert.alert_key == key
-    ).first()
+    if existing_by_key is not None:
+        existing = existing_by_key.get(key)
+    else:
+        existing = db.query(Alert).filter(
+            Alert.business_id == business_id,
+            Alert.alert_key == key
+        ).first()
     if existing:
         was_inactive = not bool(existing.is_active)
         existing.severity = severity
@@ -449,6 +460,8 @@ def create_alert(
         is_active=1
     )
     db.add(alert)
+    if existing_by_key is not None:
+        existing_by_key[key] = alert
     return alert
 
 
@@ -720,7 +733,7 @@ def get_reorder_recommendations(
         else:
             risk = inventory_risk(
                 item,
-                item_forecast,
+                forecast_lookup,
                 settings.safety_stock_days,
                 settings.default_lead_time_days
             )
@@ -1230,9 +1243,9 @@ def run_what_if(
         Inventory.store_nbr == body.store_nbr,
         Inventory.family == body.family
     ).first()
-    if not item:
-        fail(404, "Inventory item not found. Upload current stock or add it in Inventory first.")
-
+    # A product with sales history but no stock record can still be simulated
+    # for demand, revenue and profit; stock-based results are then left empty
+    # rather than inventing a stock quantity.
     settings = get_assumptions(db, user.business_id)
     forecast = get_forecast_for_inventory(db, upload, data, body.horizon_days)
     selected = forecast[
@@ -1244,29 +1257,51 @@ def run_what_if(
 
     predicted = pd.to_numeric(selected["predicted_sales"], errors="coerce").fillna(0).clip(lower=0)
     baseline_units = float(predicted.sum())
-    current_stock = max(0.0, float(item.current_stock or 0))
-    current_price = float(item.selling_price or 0)
-    unit_cost = float(item.unit_cost or 0)
-    base_lead = int(item.lead_time_days or settings.default_lead_time_days or 7)
+    history = data[
+        (pd.to_numeric(data["store_nbr"], errors="coerce") == body.store_nbr)
+        & (data["family"].astype(str) == body.family)
+    ].sort_values("date")
+
+    def latest_from_history(column):
+        if column not in history.columns:
+            return 0.0
+        values = pd.to_numeric(history[column], errors="coerce").dropna()
+        return float(values.iloc[-1]) if not values.empty else 0.0
+
+    stock_known = item is not None and item.current_stock is not None
+    current_stock = max(0.0, float(item.current_stock or 0)) if stock_known else None
+    current_price = float(item.selling_price or 0) if item and item.selling_price else latest_from_history("current_price")
+    unit_cost = float(item.unit_cost or 0) if item and item.unit_cost else latest_from_history("unit_cost")
+    pack_size = float(item.pack_size) if item and item.pack_size else None
+    base_lead = int((item.lead_time_days if item else None) or settings.default_lead_time_days or 7)
     scenario_lead = base_lead + body.supplier_delay_days
     safety_days = float(settings.safety_stock_days or 0)
 
     def metrics(units, price, lead):
         average_daily = units / max(1, body.horizon_days)
+        revenue = units * price if price > 0 else None
+        profit = units * (price - unit_cost) if price > 0 and unit_cost > 0 else None
+        if current_stock is None:
+            return {
+                "total_forecast_units": round(units, 2),
+                "expected_revenue": round(revenue, 2) if revenue is not None else None,
+                "expected_profit": round(profit, 2) if profit is not None else None,
+                "stockout_risk": None, "overstock_risk": None, "days_of_cover": None, "reorder_qty": None,
+            }
         cover = current_stock / average_daily if average_daily > 0 else None
         lead_demand = average_daily * lead
         safety_stock = average_daily * safety_days
         reorder_qty = max(0.0, lead_demand + safety_stock - current_stock)
-        if item.pack_size and item.pack_size > 0:
-            reorder_qty = float(np.ceil(reorder_qty / item.pack_size) * item.pack_size)
+        if pack_size and pack_size > 0:
+            reorder_qty = float(np.ceil(reorder_qty / pack_size) * pack_size)
         else:
             reorder_qty = float(np.ceil(reorder_qty))
         if average_daily <= 0:
             stockout_score = 0 if current_stock > 0 else 100
             overstock_score = 100 if current_stock > 0 else 0
         else:
-            stockout_score = _risk_score(100 / (1 + np.exp(-((lead + safety_days - cover) / 2.0))))
-            overstock_score = _risk_score(100 / (1 + np.exp(-((cover - 30.0) / 5.0))))
+            stockout_score = _risk_score(_logistic((lead + safety_days - cover) / 2.0))
+            overstock_score = _risk_score(_logistic((cover - 30.0) / 5.0))
         revenue = units * price if price > 0 else None
         profit = units * (price - unit_cost) if price > 0 and unit_cost > 0 else None
         return {
@@ -1301,12 +1336,17 @@ def run_what_if(
         },
         "baseline": baseline,
         "scenario": scenario,
-        "is_assumed": bool(body.demand_change_pct or body.supplier_delay_days or not item.lead_time_days),
+        "is_assumed": bool(body.demand_change_pct or body.supplier_delay_days or not (item and item.lead_time_days)),
+        "inventory_available": stock_known,
+        "stock_note": None if stock_known else (
+            "No current stock record exists for this product at this store, so stock cover, risk and reorder "
+            "quantity cannot be calculated. Upload a stock file or add the item in Inventory to see them."
+        ),
         "assumptions": {
             "demand_change_pct": body.demand_change_pct,
             "supplier_delay_days": body.supplier_delay_days,
             "lead_time_days": base_lead,
-            "lead_time_is_default": not bool(item.lead_time_days),
+            "lead_time_is_default": not bool(item and item.lead_time_days),
             "price_elasticity_applied": False
         },
         "warning": (
@@ -1420,6 +1460,14 @@ def explain_recommendation(
         "current_price": "Selling price", "price_ratio": "Price vs usual price",
         "unit_cost": "Unit cost", "pack_size": "Pack size", "product_category_code": "Product category",
         "is_national_holiday": "National holiday",
+        "horizon": "Days ahead", "rm7_o": "Last 7 days average", "rm28_o": "Last 28 days average",
+        "rm91_o": "Last 91 days average", "nz28_o": "Share of days with a sale",
+        "lag_dow_o": "Same weekday, latest week", "dow4_o": "Same weekday, last 4 weeks",
+        "product_rm28_o": "Product level across stores", "store_rm28_o": "Store level",
+        "expanding_mean": "Long-run average", "roll_mean_56": "56-day average (16+ days ago)",
+        "roll_mean_91": "91-day average (16+ days ago)", "nonzero_rate_28": "Sale frequency (16+ days ago)",
+        "product_level_28": "Product level (16+ days ago)", "store_level_28": "Store level (16+ days ago)",
+        "category_level_28": "Category level (16+ days ago)",
     }
     for factor in factors:
         factor["label"] = labels.get(factor["feature"], factor["feature"])

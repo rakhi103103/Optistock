@@ -11,9 +11,10 @@ import { validateDateRange } from '../utils/validation.js';
  */
 export default function FilterBar({ fields = ['store_nbr', 'family'], required = false, extra }) {
   const { filters, effective, setFilter } = useFilters();
-  const { stores, families, date_min, date_max } = useAppData();
+  const { stores, families: allFamilies, familiesForStore, date_min, date_max } = useAppData();
   const id = useId();
   const values = required ? effective : filters;
+  const families = familiesForStore ? familiesForStore(values.store_nbr) : allFamilies;
   const dateError = validateDateRange(filters.date_from, filters.date_to, date_min, date_max);
 
   return (
@@ -25,7 +26,12 @@ export default function FilterBar({ fields = ['store_nbr', 'family'], required =
             id={`${id}-store`}
             className="input"
             value={values.store_nbr}
-            onChange={(e) => setFilter('store_nbr', e.target.value === '' ? '' : Number(e.target.value))}
+            onChange={(e) => {
+              const store = e.target.value === '' ? '' : Number(e.target.value);
+              setFilter('store_nbr', store);
+              // Keep the product only if it is sold at the newly selected store.
+              if (values.family && familiesForStore && !familiesForStore(store).includes(values.family)) setFilter('family', '');
+            }}
           >
             {!required && <option value="">All stores</option>}
             {stores.map((s) => (
@@ -54,7 +60,7 @@ export default function FilterBar({ fields = ['store_nbr', 'family'], required =
         <div className="filter">
           <label htmlFor={`${id}-horizon`}>Horizon</label>
           <select id={`${id}-horizon`} className="input" value={filters.horizon_days} onChange={(e) => setFilter('horizon_days', Number(e.target.value))}>
-            {HORIZON_DAYS.map((h) => (
+            {(HORIZON_DAYS.includes(filters.horizon_days) ? HORIZON_DAYS : [...HORIZON_DAYS, filters.horizon_days].sort((a, b) => a - b)).map((h) => (
               <option key={h} value={h}>
                 {h} days
               </option>

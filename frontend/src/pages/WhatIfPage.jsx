@@ -35,7 +35,7 @@ const SLIDERS = [
 
 export default function WhatIfPage() {
   const { effective } = useFilters();
-  const { stores, families, currency_symbol } = useAppData();
+  const { stores, families: allFamilies, familiesForStore, currency_symbol } = useAppData();
   const { saved, save, remove } = useScenarios();
   const [inputs, setInputs] = useState({ store_nbr: effective.store_nbr, family: effective.family, horizon_days: effective.horizon_days, ...DEFAULTS });
   const [errors, setErrors] = useState({});
@@ -44,6 +44,7 @@ export default function WhatIfPage() {
   const [busy, setBusy] = useState(false);
   const [slow, setSlow] = useState(false);
 
+  const families = familiesForStore ? familiesForStore(inputs.store_nbr) : allFamilies;
   const fmt = (kind, v) => (kind === 'money' ? formatMoney(v, currency_symbol) : kind === 'score' ? formatScore(v) : formatUnits(v));
   const set = (k, v) => setInputs((s) => ({ ...s, [k]: v }));
 
@@ -93,7 +94,12 @@ export default function WhatIfPage() {
           <SelectField
             label="Store"
             value={inputs.store_nbr}
-            onChange={(e) => set('store_nbr', Number(e.target.value))}
+            onChange={(e) => {
+              const store = Number(e.target.value);
+              set('store_nbr', store);
+              const available = familiesForStore ? familiesForStore(store) : allFamilies;
+              if (!available.includes(inputs.family) && available.length) set('family', available[0]);
+            }}
             options={stores.map((s) => ({ value: s.store_nbr, label: s.label || `Store ${s.store_nbr}` }))}
             error={errors.store_nbr}
           />
@@ -161,6 +167,7 @@ export default function WhatIfPage() {
           <div className="card-head">
             <h2 className="section-title">Baseline vs scenario</h2>
             {result && <AssumedBadge show={result.is_assumed === true} text="Some inputs, such as how much demand reacts to price, are assumptions, not measured from your data." />}
+            {result?.stock_note && <Notice tone="info">{result.stock_note}</Notice>}
           </div>
           {busy && <LoadingState slow={slow} label="Running the scenario..." />}
           {!busy && runError && <ErrorState error={runError} onRetry={run} compact />}

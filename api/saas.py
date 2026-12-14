@@ -11,7 +11,7 @@ import pandas as pd
 from src.forecasting.business import forecast_business
 
 from fastapi import (
-    APIRouter, Depends, File, Form,
+    APIRouter, BackgroundTasks, Depends, File, Form,
     HTTPException, UploadFile
 )
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -2359,10 +2359,100 @@ def combine_uploads(
 @router.post("/upload/dataset/{dataset_id}/process")
 def process_dataset(
     dataset_id: str,
+    background_tasks: BackgroundTasks,
+    mode: str = "replace",
     user: User = Depends(current_user),
     db: Session = Depends(get_db)
 ):
+    """Process a confirmed batch.
+
+    mode=replace (default): this batch becomes the business's sales history.
+    mode=append: newer sales are added to the existing history; for each store
+    in the new batch, existing days from the new batch's first date onward are
+    replaced by the new data. Earlier history is kept.
+    """
     require_writer(user, "upload or change business data")
+    mode = (mode or "replace").strip().lower()
+    if mode not in {"replace", "append"}:
+        fail(422, "mode must be 'replace' or 'append'.")
+    previous = ready_upload(db, user) if mode == "append" else None
+    result = _process_dataset_impl(dataset_id, user, db)
+    if mode == "append" and isinstance(result, dict) and result.get("processed_upload_id"):
+        result["history_merge"] = _append_previous_history(db, user, previous, result["processed_upload_id"], dataset_id)
+    elif mode == "append":
+        result["history_merge"] = {"status": "skipped", "reason": "This batch has no sales history to append."}
+    if isinstance(result, dict) and result.get("processed_upload_id"):
+        # Train the shared forecast now, so the dashboard is ready sooner.
+        background_tasks.add_task(_warm_forecast, user.business_id, result["processed_upload_id"])
+        result["forecast_training"] = "started"
+    return result
+
+
+def _warm_forecast(business_id, upload_id):
+    db = SessionLocal()
+    try:
+        upload = db.query(Upload).filter(Upload.id == upload_id, Upload.business_id == business_id).first()
+        if upload is not None:
+            from api.forecast_service import ForecastUnavailable, get_forecast_run
+            try:
+                get_forecast_run(db, upload)
+            except ForecastUnavailable:
+                pass
+    except Exception as error:
+        print("Background forecast training failed:", repr(error))
+    finally:
+        db.close()
+
+
+def _append_previous_history(db, user, previous, new_upload_id, dataset_id):
+    if previous is None or previous.dataset_id == dataset_id or not previous.mapped_path or not os.path.exists(previous.mapped_path):
+        return {"status": "skipped", "reason": "No earlier processed sales history was found, so this batch is the full history."}
+    generated = db.query(Upload).filter(Upload.id == new_upload_id, Upload.business_id == user.business_id).first()
+    if generated is None or not generated.mapped_path:
+        return {"status": "skipped", "reason": "The new processed dataset could not be found."}
+    old = pd.read_csv(previous.mapped_path)
+    new = pd.read_csv(generated.mapped_path)
+    old_measure = set(old.get("sales_measure", pd.Series(dtype=str)).dropna().astype(str).str.lower())
+    new_measure = set(new.get("sales_measure", pd.Series(dtype=str)).dropna().astype(str).str.lower())
+    if old_measure and new_measure and old_measure != new_measure:
+        return {"status": "skipped", "reason": f"The earlier history is measured in {', '.join(sorted(old_measure))} and the new data in {', '.join(sorted(new_measure))}; they cannot be combined."}
+    for frame in (old, new):
+        frame["date"] = pd.to_datetime(frame["date"], errors="coerce")
+        frame["store_nbr"] = pd.to_numeric(frame["store_nbr"], errors="coerce")
+    starts = new.groupby("store_nbr")["date"].min()
+    replace_from = old["store_nbr"].map(starts)
+    keep = replace_from.isna() | (old["date"] < replace_from)
+    kept = old.loc[keep]
+    merged = pd.concat([kept, new], ignore_index=True, sort=False).sort_values(["date", "store_nbr", "family"])
+    old_products = set(old["family"].astype(str))
+    new_products = set(new["family"].astype(str))
+    overlap = len(new_products & old_products) / max(1, len(new_products))
+    if overlap < 0.5:
+        # The update may identify products by ID while the earlier history uses
+        # catalogue names: reuse the earlier batch's catalogue to align them.
+        from api.relationship_integration import catalogue_family_lookup_for_batch
+        lookup = catalogue_family_lookup_for_batch(db, user, previous.dataset_id)
+        if lookup:
+            new["family"] = [lookup.get(str(v).strip().casefold(), v) for v in new["family"].astype(str)]
+            merged = pd.concat([kept, new], ignore_index=True, sort=False).sort_values(["date", "store_nbr", "family"])
+            new_products = set(new["family"].astype(str))
+            overlap = len(new_products & old_products) / max(1, len(new_products))
+    merged["date"] = merged["date"].dt.strftime("%Y-%m-%d")
+    merged.to_csv(generated.mapped_path, index=False)
+    generated.rows_accepted = int(len(merged))
+    db.commit()
+    warning = None
+    if overlap < 0.5 and len(new_products) > 3:
+        warning = (f"Only {overlap:.0%} of the products in the new upload match earlier product names. "
+                   "Check that both uploads identify products the same way (same product ID / catalogue).")
+    return {
+        "status": "appended", "earlier_rows_kept": int(len(kept)), "new_rows": int(len(new)),
+        "combined_rows": int(len(merged)), "history_start": merged["date"].min(), "history_end": merged["date"].max(),
+        "product_name_overlap_pct": round(overlap * 100, 1), "warning": warning,
+    }
+
+
+def _process_dataset_impl(dataset_id, user, db):
     batch = (
         db.query(DatasetBatch)
         .filter(
@@ -2867,12 +2957,16 @@ def upload_history(
         .all()
     )
 
+    current = ready_upload(db, user)
     return [
         {
             "upload_id": item.id,
+            "dataset_id": item.dataset_id,
             "file_name": item.file_name,
+            "file_role": item.file_role,
             "status": item.status,
             "rows_accepted": item.rows_accepted,
+            "is_active_sales_history": bool(current and current.id == item.id),
             "created_at": item.created_at.isoformat()
         }
         for item in records
@@ -2912,6 +3006,8 @@ def data_freshness(last_date):
         "today": today.strftime("%Y-%m-%d"),
         "days_since_latest_record": age,
         "is_stale": stale,
+        # Any gap of more than a day: the coming days are best forecast from today.
+        "forecast_from_today_recommended": age > 1,
         "message": (
             f"Your latest sales record is from {last.strftime('%d %b %Y')} ({age} days ago). "
             "Forecasts continue from that date, not from today; upload newer sales to forecast the coming days."
@@ -3017,7 +3113,12 @@ def business_filters(
         for store_nbr in store_volume.index
     ]
     top = volume.index[0] if len(volume) else (None, None)
+    families_by_store = {
+        str(int(store)): sorted(group.astype(str).unique().tolist())
+        for store, group in data.groupby("store_nbr")["family"]
+    }
     return {
+        "families_by_store": families_by_store,
         "source": "business_upload",
         "upload_id": upload.id,
         "stores": stores,
@@ -3035,10 +3136,16 @@ def business_forecast(
     store_nbr: int | None = None,
     family: str | None = None,
     history_days: int = 120,
+    start: str = "last_record",
     user: User = Depends(current_user),
     db: Session = Depends(get_db)
 ):
     """Forecast for the whole business, one store, one product or one series.
+
+    start=last_record (default): the window begins the day after the newest
+    sales record (the same period accuracy is measured on).
+    start=today: the window begins today; days between the last record and
+    today are returned separately as `gap_points` (model estimates, not data).
 
     Uses the shared forecast run (one trained HistGradientBoostingRegressor per
     processed dataset), so this page agrees with Inventory, Reorder, What-If
@@ -3046,12 +3153,15 @@ def business_forecast(
     """
     from api.forecast_service import (
         ForecastUnavailable, confidence_from_wape, evaluation_frame,
-        forecast_frame, get_forecast_run, metrics_for,
+        forecast_frame, get_forecast_run, metrics_for, forecast_coverage, today as today_utc,
     )
     from src.forecasting.business import MAX_FORECAST_HORIZON, MODEL_HORIZON
 
     if horizon < 1 or horizon > MAX_FORECAST_HORIZON:
         fail(422, f"horizon must be between 1 and {MAX_FORECAST_HORIZON} days.")
+    start = (start or "last_record").strip().lower()
+    if start not in {"last_record", "today"}:
+        fail(422, "start must be 'last_record' or 'today'.")
     upload = ready_upload(db, user)
     if not upload:
         fail(422, "No validated sales history is available. Upload and process sales data before requesting a forecast.")
@@ -3070,10 +3180,39 @@ def business_forecast(
     except ForecastUnavailable as error:
         fail(422, str(error))
 
-    points_frame = forecast_frame(run, horizon, store_nbr, family)
+    first_day, last_day = forecast_coverage(run)
+    window_start = first_day
+    gap_frame = None
+    if start == "today" and first_day is not None:
+        now = today_utc()
+        if now > first_day:
+            if now + pd.Timedelta(days=horizon - 1) > last_day:
+                fail(422, (
+                    f"Your newest sales record is from {(first_day - pd.Timedelta(days=1)).date()}. Forecasting from today "
+                    f"needs more than {int((last_day - first_day).days) + 1} days ahead, which is beyond what OptiStock "
+                    "forecasts reliably. Upload newer sales (Upload data → add to existing history) or forecast from the last record."
+                ))
+            window_start = now
+            gap_frame = forecast_frame(run, None, store_nbr, family)
+            gap_frame = gap_frame[gap_frame["date"] < now]
+    points_frame = forecast_frame(run, horizon, store_nbr, family, start=window_start)
     if points_frame.empty:
         fail(404, "The model produced no forecast for this selection (the product may have no recent sales history).")
-    points_frame = points_frame.groupby("date", as_index=False)[["predicted_sales", "baseline_sales", "lower_bound", "upper_bound"]].sum()
+    def combine(frame):
+        """Sum series per day. Band half-widths combine as independent errors
+        (square root of the sum of squares) instead of adding every series'
+        worst case, which would make a business-wide band meaninglessly wide."""
+        frame = frame.copy()
+        frame["low_sq"] = (frame["predicted_sales"] - frame["lower_bound"]).clip(lower=0) ** 2
+        frame["high_sq"] = (frame["upper_bound"] - frame["predicted_sales"]).clip(lower=0) ** 2
+        daily_sum = frame.groupby("date", as_index=False)[["predicted_sales", "baseline_sales", "low_sq", "high_sq"]].sum()
+        daily_sum["lower_bound"] = (daily_sum["predicted_sales"] - np.sqrt(daily_sum["low_sq"])).clip(lower=0)
+        daily_sum["upper_bound"] = daily_sum["predicted_sales"] + np.sqrt(daily_sum["high_sq"])
+        return daily_sum[["date", "predicted_sales", "baseline_sales", "lower_bound", "upper_bound"]]
+
+    points_frame = combine(points_frame)
+    if gap_frame is not None and not gap_frame.empty:
+        gap_frame = combine(gap_frame)
     evaluation = evaluation_frame(run, store_nbr, family)
     metrics = metrics_for(evaluation)
     series_count = int(selected.groupby(["store_nbr", "family"]).ngroups)
@@ -3095,10 +3234,16 @@ def business_forecast(
     if low_volume:
         warnings.append("This selection sold very little during the evaluation window, so its forecast is less reliable.")
     if series_count > 1:
-        warnings.append(f"Values are the sum of {series_count} store/product series; the band is the sum of their individual bands (conservative).")
+        warnings.append(f"Values are the sum of {series_count} store/product series; the band combines their individual errors assuming they are independent.")
     freshness = data_freshness(sales["date"].max())
-    if freshness and freshness["is_stale"]:
+    if freshness and freshness["is_stale"] and start == "last_record":
         warnings.insert(0, freshness["message"])
+    if start == "today" and gap_frame is not None and not gap_frame.empty:
+        warnings.insert(0, (
+            f"Forecast starts today. Your sales records end on {(first_day - pd.Timedelta(days=1)).date()}, so the "
+            f"{len(gap_frame)} days in between are model estimates, not recorded sales. Accuracy was measured only "
+            "for the 16 days right after the last record."
+        ))
 
     return {
         "source": "business_upload",
@@ -3123,6 +3268,9 @@ def business_forecast(
             {"date": day.strftime("%Y-%m-%d"), "actual_sales": round(float(value), 2)}
             for day, value in daily.items()
         ],
+        "start": start,
+        "forecast_start": points_frame["date"].min().strftime("%Y-%m-%d"),
+        "last_record_date": (first_day - pd.Timedelta(days=1)).strftime("%Y-%m-%d") if first_day is not None else None,
         "points": [
             {
                 "date": row.date.strftime("%Y-%m-%d"),
@@ -3132,6 +3280,11 @@ def business_forecast(
                 "upper_bound": round(float(row.upper_bound), 2),
             }
             for row in points_frame.itertuples(index=False)
+        ],
+        "gap_points": [
+            {"date": row.date.strftime("%Y-%m-%d"), "forecast_sales": round(float(row.predicted_sales), 2),
+             "lower_bound": round(float(row.lower_bound), 2), "upper_bound": round(float(row.upper_bound), 2)}
+            for row in (gap_frame.itertuples(index=False) if gap_frame is not None and not gap_frame.empty else [])
         ],
         "total_forecast": round(float(points_frame["predicted_sales"].sum()), 2),
         "metrics": metrics,

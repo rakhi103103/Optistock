@@ -155,10 +155,17 @@ async function fetchRequest({ method, path, query, body, timeoutMs = 30000 }) {
     });
 
     const text = await response.text().catch(() => '');
+    const data = parseJson(text);
+
+    // The dev-server proxy answers 500/502/504 with a non-JSON body when the
+    // backend is not running; report that as a connection problem.
+    if (response.status >= 500 && (data === null || typeof data !== 'object')) {
+      return { status: 0, data: { message: connectionMessage() } };
+    }
 
     return {
       status: response.status,
-      data: parseJson(text),
+      data,
     };
   } catch (error) {
     console.error(
@@ -171,12 +178,18 @@ async function fetchRequest({ method, path, query, body, timeoutMs = 30000 }) {
       data: {
         message: error.name === 'AbortError'
           ? `The ${method} ${path} request exceeded its ${Math.round(timeoutMs / 1000)}-second time limit. The server may still be processing it; check the backend terminal before retrying.`
-          : error.message || 'Unable to connect to the server.',
+          : connectionMessage(),
       },
     };
   } finally {
     if (timeoutId) clearTimeout(timeoutId);
   }
+}
+
+
+function connectionMessage() {
+  const target = API_BASE_URL.startsWith('/') ? 'the OptiStock backend (http://127.0.0.1:8000)' : API_BASE_URL;
+  return `Cannot reach ${target}. Make sure the backend is running (uvicorn api.main:app --reload --port 8000) and check its terminal for a startup error, then try again.`;
 }
 
 
@@ -209,7 +222,7 @@ function xhrUpload({ method, path, formData, onUploadProgress }) {
 
     xhr.onerror = () => resolve({
       status: 0,
-      data: { message: 'Unable to reach the server. Check your connection and the API address.' }
+      data: { message: connectionMessage() }
     });
 
     xhr.timeout = 15 * 60 * 1000;

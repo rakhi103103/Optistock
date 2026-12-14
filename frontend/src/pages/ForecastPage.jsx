@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { Link } from 'react-router-dom';
 import PageHeader, { LowDataBanner } from '../components/PageHeader.jsx';
 import FilterBar from '../components/FilterBar.jsx';
 import KpiCard from '../components/KpiCard.jsx';
@@ -14,20 +15,77 @@ import { useAppData } from '../context/AppDataContext.jsx';
 import { formatDate, formatDateTime, formatDateWithWeekday, formatNumber, formatPct, formatUnits, isNil } from '../utils/format.js';
 import { isWithin } from '../utils/dates.js';
 
+const MAX_HORIZON = 28;
+
+function addDaysIso(iso, days) {
+  const d = new Date(`${iso}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+
+function todayIso() {
+  return new Date().toISOString().slice(0, 10);
+}
+
+/** "Forecast from" + "Forecast until": the two choices for where the forecast window sits. */
+function ForecastWindow({ lastDate, start, onStart, horizon, onHorizon }) {
+  if (!lastDate) return null;
+  const today = todayIso();
+  const stale = today > addDaysIso(lastDate, 1);
+  const startDate = start === 'today' && stale ? today : addDaysIso(lastDate, 1);
+  return (
+    <>
+      <div className="filter">
+        <label htmlFor="forecast-from">Forecast from</label>
+        <select id="forecast-from" className="input" value={start} onChange={(e) => onStart(e.target.value)}>
+          <option value="last_record">Day after last sales record ({addDaysIso(lastDate, 1)})</option>
+          <option value="today" disabled={!stale}>Today ({today}){stale ? '' : ' – same as above'}</option>
+        </select>
+      </div>
+      <div className="filter">
+        <label htmlFor="forecast-until">Forecast until</label>
+        <input
+          id="forecast-until"
+          type="date"
+          className="input"
+          value={addDaysIso(startDate, horizon - 1)}
+          min={startDate}
+          max={addDaysIso(startDate, MAX_HORIZON - 1)}
+          onChange={(e) => {
+            const days = Math.round((new Date(`${e.target.value}T00:00:00Z`) - new Date(`${startDate}T00:00:00Z`)) / 86400000) + 1;
+            if (days >= 1 && days <= MAX_HORIZON) onHorizon(days);
+          }}
+        />
+      </div>
+    </>
+  );
+}
+
 export default function ForecastPage() {
-  const { effective } = useFilters();
+  const { effective, setFilter } = useFilters();
+  const { date_max } = useAppData();
   const { store_nbr, family, horizon_days } = effective;
+  const [start, setStart] = useState('last_record');
   const [explain, setExplain] = useState(null);
-  const result = useApi(() => api.getForecast({ store_nbr, family, horizon_days }), [store_nbr, family, horizon_days], {
+  const result = useApi(() => api.getForecast({ store_nbr, family, horizon_days, start }), [store_nbr, family, horizon_days, start], {
     enabled: store_nbr !== '' && family !== '',
   });
 
   return (
     <>
       <PageHeader title="Forecast" description="Expected sales, how sure we are, and whether the model beats a simple rule." />
-      <FilterBar fields={['store_nbr', 'family', 'horizon_days', 'dates']} required />
-      <AsyncContent result={result} loadingLabel="Loading the forecast..." isEmpty={(d) => !Array.isArray(d.points) || d.points.length === 0} empty={<EmptyState title="No forecast for this selection" text="Try another store, product family or horizon." />}>
-        {(data) => <ForecastBody data={data} dateFrom={effective.date_from} dateTo={effective.date_to} onExplain={setExplain} />}
+      <FilterBar
+        fields={['store_nbr', 'family', 'dates']}
+        required
+        extra={<ForecastWindow lastDate={date_max} start={start} onStart={setStart} horizon={horizon_days} onHorizon={(days) => setFilter('horizon_days', days)} />}
+      />
+      <p className="small muted">
+        Your sales records end on {date_max || '—'}. <strong>Day after last record</strong> is the period whose accuracy is measured.
+        {' '}<strong>Today</strong> forecasts the coming days; the days between your last record and today are estimated by the model.
+        Up to {MAX_HORIZON} days can be forecast from either start.
+      </p>
+      <AsyncContent result={result} loadingLabel="Loading the forecast (the first time, the model trains on your data)..." isEmpty={(d) => !Array.isArray(d.points) || d.points.length === 0} empty={<EmptyState title="No forecast for this selection" text="Try another store, product family or horizon." />}>
+        {(data) => <ForecastBody data={data} dateFrom={effective.date_from} dateTo={effective.date_to} onExplain={setExplain} onForecastFromToday={() => setStart('today')} />}
       </AsyncContent>
       <ExplainDrawer target={explain} onClose={() => setExplain(null)} />
     </>
@@ -43,7 +101,7 @@ function comparisonSentence(m) {
   return `The model is not better than the simple rule for this selection (error ${formatPct(m.wape)} versus ${formatPct(m.baseline_wape)}). Treat this forecast with extra caution.`;
 }
 
-function ForecastBody({ data, dateFrom, dateTo, onExplain }) {
+function ForecastBody({ data, dateFrom, dateTo, onExplain, onForecastFromToday }) {
   const { storeLabel } = useAppData();
   const unit = data.sales_measure === 'revenue' ? 'in revenue' : 'units';
   const m = data.metrics || {};
@@ -56,12 +114,28 @@ function ForecastBody({ data, dateFrom, dateTo, onExplain }) {
   return (
     <div className="stack-24">
       <LowDataBanner show={data.low_data_warning === true} message={data.data_warning_message} />
+      {data.freshness?.forecast_from_today_recommended && !data.freshness?.is_stale && data.start !== 'today' && (
+        <div className="banner banner-info" role="note">
+          <span>
+            Your sales data ends {data.freshness.days_since_latest_record} days before today, so this window starts in the past.{' '}
+            <button type="button" className="btn btn-secondary btn-small" onClick={onForecastFromToday}>Forecast from today</button>
+          </span>
+        </div>
+      )}
+      {data.freshness?.is_stale && data.start !== 'today' && (
+        <div className="row gap-12 wrap">
+          <button type="button" className="btn btn-secondary btn-small" onClick={onForecastFromToday}>
+            Forecast from today instead
+          </button>
+          <Link className="btn btn-secondary btn-small" to="/upload?mode=append">Upload newer sales (add to history)</Link>
+        </div>
+      )}
 
       <section className="card">
         <div className="card-head">
           <div>
             <h2 className="section-title">
-              {storeLabel(data.store_nbr)} · {data.family} · next {data.horizon_days} days
+              {storeLabel(data.store_nbr)} · {data.family} · {formatDate(points[0]?.date)} – {formatDate(points[points.length - 1]?.date)}
             </h2>
             <p className="small muted">
               {data.model_name || 'Model'} · generated {formatDateTime(data.generated_at)}
@@ -78,7 +152,12 @@ function ForecastBody({ data, dateFrom, dateTo, onExplain }) {
           Likely total: <strong>{formatUnits(total('lower_bound'))} – {formatUnits(total('upper_bound'))}</strong> {unit}
           <span className="muted"> (central estimate about {formatUnits(total('forecast_sales'))}; band from the model's own test-period errors)</span>
         </p>
-        <ForecastChart history={history} points={points} />
+        <ForecastChart
+          history={history}
+          points={[...(Array.isArray(data.gap_points) ? data.gap_points : []), ...points]}
+          forecastStart={data.forecast_start}
+          title={data.start === 'today' ? 'Forecast from today' : 'Sales forecast'}
+        />
       </section>
 
       <section aria-labelledby="accuracy-title">

@@ -512,11 +512,13 @@ def _token_fields(name: str) -> tuple[str, ...]:
     if words & {"sold"} and not has_id:
         return ("quantity_sold",)
     if words & _STORE_WORDS:
-        if has_id:
-            return ("store_id",)
+        if words & {"type", "format", "class", "category", "size", "tier"}:
+            return ("store_type",)
         if words & {"name", "title"}:
             return ("store_name",)
-        return ("store_id",)
+        if has_id or words <= (_STORE_WORDS | {"no", "nbr", "number"}):
+            return ("store_id",)
+        return ()
     if words & _PRODUCT_WORDS:
         if words & {"name", "description", "desc", "title"}:
             return ("product_name",)
@@ -528,6 +530,9 @@ def _token_fields(name: str) -> tuple[str, ...]:
         return ("discount",)
     if words == {"sales"} or words == {"total", "sales"}:
         return ("sales_measure",)
+    if has_id and len(words) <= 3:
+        # A record's own identifier (link_id, line_no, record_key ...).
+        return ("row_id",)
     return ()
 
 
@@ -548,7 +553,7 @@ def _header_hint(name: str, series: pd.Series, inferred_type: str) -> list[dict[
         "invoice_id": {"text", "identifier", "integer"}, "row_id": {"text", "identifier", "integer"},
         "product_name": {"text"}, "customer_name": {"text"}, "category": {"text"}, "supplier_name": {"text"},
         "city": {"text"}, "region": {"text"}, "geographic_area": {"text"},
-        "store_type": {"text"}, "store_cluster": {"text", "integer", "identifier"},
+        "store_type": {"text", "boolean"}, "store_cluster": {"text", "integer", "identifier"},
         "email": {"text"}, "phone": {"text"}, "movement_type": {"text"},
         "payment_method": {"text"}, "event_description": {"text"},
         "delivery_status": {"text"}, "return_reason": {"text"},
@@ -642,6 +647,9 @@ def _role_candidates_from_schema(profile: dict[str, Any], frame: pd.DataFrame | 
         # A global product master with standard price/cost is not a pricing file.
         ("pricing", {"product_id", "unit_price", "unit_cost", "store_id"}, 0.96),
         ("product_supplier", {"product_id", "supplier_id", "row_id", "lead_time_days"}, 0.97),
+        # Product-supplier links need not have their own row ID.
+        ("product_supplier", {"product_id", "supplier_id", "lead_time_days"}, 0.965),
+        ("product_supplier", {"product_id", "supplier_id", "minimum_order_quantity"}, 0.965),
         ("products", {"product_id", "product_name", "category"}, 0.99),
         ("customers", {"customer_id", "customer_name"}, 0.97),
         ("suppliers", {"supplier_id", "supplier_name"}, 0.97),

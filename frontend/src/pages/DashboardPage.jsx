@@ -126,7 +126,7 @@ function DashboardBody({
       : formatter(value);
 
   const businessValue = (value, isAvailable) => {
-    if (metricsLoading) return 'Loading...';
+    if (metricsLoading) return 'Analysing...';
     if (metricsError) return 'Unavailable';
     if (!isAvailable || value === null || value === undefined) {
       return 'Not connected';
@@ -139,7 +139,18 @@ function DashboardBody({
   return (
     <div className="stack-24">
 
-      {summary.freshness?.is_stale && <Notice tone="warning">{summary.freshness.message}</Notice>}
+      {summary.freshness && !summary.freshness.is_stale && summary.freshness.days_since_latest_record > 1 && (
+        <Notice tone="info">
+          {`Sales data runs to ${summary.freshness.latest_record_date} (${summary.freshness.days_since_latest_record} days ago). Forecasts and stock risk start today; the ${summary.freshness.days_since_latest_record - 1} day(s) in between are model estimates.`}
+        </Notice>
+      )}
+      {summary.freshness?.is_stale && (
+        <Notice tone="warning">
+          {data.forecast_from_today
+            ? `Your latest sales record is from ${summary.freshness.latest_record_date} (${summary.freshness.days_since_latest_record} days ago). The forecast below starts today; the days in between are model estimates. Upload newer sales (Upload data → add to existing history) for better accuracy.`
+            : summary.freshness.message}
+        </Notice>
+      )}
 
       <section className="kpi-grid" aria-label="Key figures">
 
@@ -149,7 +160,7 @@ function DashboardBody({
             k.total_forecast_next_14d,
             (value) => `≈ ${formatUnits(value)}`
           )}
-          sub={`Forecast ${unit} · ${selection}`}
+          sub={`${data.forecast_from_today ? 'From today' : 'After your last sales record'} · ${unit} · ${selection}`}
           tooltip="Sum of the HistGradientBoostingRegressor forecast for the next 14 days."
         />
 
@@ -225,6 +236,7 @@ function DashboardBody({
               points={points}
               height={280}
               showBaseline={false}
+              forecastStart={data.forecast_start}
             />
           ) : (
             <EmptyState
@@ -279,7 +291,7 @@ function DashboardBody({
             </h2>
 
             {metricsLoading ? (
-              <p className="muted small">Loading inventory risk...</p>
+              <p className="muted small">Analysing stock against the forecast (the first time, the model trains on your data)...</p>
             ) : metricsError ? (
               <p className="muted small">
                 Could not load business inventory risk.

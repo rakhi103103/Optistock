@@ -9,7 +9,7 @@ import { token } from '../utils/tokens.js';
  * upper_bound (light), baseline (dashed grey). Hover shows exact values.
  * Accepts history [{date, actual_sales}] and points [{date, forecast_sales, lower_bound, upper_bound, baseline_sales}].
  */
-export default function ForecastChart({ history = [], points = [], height = 320, title = 'Sales forecast', showBaseline = true }) {
+export default function ForecastChart({ history = [], points = [], height = 320, title = 'Sales forecast', showBaseline = true, forecastStart: startOverride = null }) {
   const colors = {
     actual: token('--color-primary'),
     forecast: token('--color-forecast'),
@@ -47,11 +47,11 @@ export default function ForecastChart({ history = [], points = [], height = 320,
     }
     const rows = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
     const first = (points || []).find((p) => p && p.date);
-    return { data: rows, hasBand: band, hasBaseline: base && showBaseline, forecastStart: first ? first.date : null };
-  }, [history, points, showBaseline]);
+    return { data: rows, hasBand: band, hasBaseline: base && showBaseline, forecastStart: startOverride || (first ? first.date : null) };
+  }, [history, points, showBaseline, startOverride]);
 
   const summary = useMemo(() => {
-    const fc = (points || []).filter((p) => p && !isNil(p.forecast_sales));
+    const fc = (points || []).filter((p) => p && !isNil(p.forecast_sales) && (!forecastStart || p.date >= forecastStart));
     if (!fc.length) return 'No forecast values are available for this selection.';
     const total = (k) => fc.reduce((a, p) => a + (Number(p[k]) || 0), 0);
     const hist = (history || []).filter((h) => h && !isNil(h.actual_sales));
@@ -60,7 +60,7 @@ export default function ForecastChart({ history = [], points = [], height = 320,
       : '';
     const range = hasBand ? ` Likely total between ${formatUnits(total('lower_bound'))} and ${formatUnits(total('upper_bound'))} units` : ` Expected total about ${formatUnits(total('forecast_sales'))} units`;
     return `${title}: ${fc.length} days from ${formatDate(fc[0].date)} to ${formatDate(fc[fc.length - 1].date)}.${range}.${histText}`;
-  }, [points, history, hasBand, title]);
+  }, [points, history, hasBand, title, forecastStart]);
 
   if (!data.length) return <p className="muted">No data to chart.</p>;
 

@@ -241,6 +241,7 @@ def calculate_inventory_metrics(
     medium_risk_count = 0
     low_risk_count = 0
     items_without_forecast = 0
+    results_by_item = {}
 
     for item in items:
 
@@ -254,6 +255,7 @@ def calculate_inventory_metrics(
         if result is None:
             items_without_forecast += 1
             continue
+        results_by_item[item.id] = result
 
         risk = result["inventory_risk"]
 
@@ -320,7 +322,8 @@ def calculate_inventory_metrics(
         "high_risk_count": high_risk_count,
         "medium_risk_count": medium_risk_count,
         "low_risk_count": low_risk_count,
-        "items_without_forecast": items_without_forecast
+        "items_without_forecast": items_without_forecast,
+        "results_by_item": results_by_item,
     }
 
 
@@ -331,9 +334,10 @@ def calculate_inventory_metrics(
 def calculate_dead_stock(data, items):
     """Identify stocked products with a long gap since their last recorded sale.
 
-    Missing product dates are not automatically treated as zero-sales days.
-    The last-sale calculation uses the full uploaded history, while the
-    average-sales indicator uses the configured recent lookback window.
+    Vectorised: one grouped pass over the sales history. Days without a sales
+    record count as zero-sales days. The last-sale calculation uses the full
+    uploaded history; the average uses the most recent 90 days (or the
+    available history if shorter), including zero days.
     """
     if data is None or data.empty or not items:
         return []
@@ -341,12 +345,10 @@ def calculate_dead_stock(data, items):
         measures = set(data["sales_measure"].dropna().astype(str).str.strip().str.lower().unique())
         if measures != {"units"}:
             return []
-
-    required = {"date", "sales", "store_nbr", "family"}
-    if not required.issubset(data.columns):
+    if not {"date", "sales", "store_nbr", "family"}.issubset(data.columns):
         return []
 
-    df = data.copy()
+    df = data[["date", "sales", "store_nbr", "family"]].copy()
     df["date"] = pd.to_datetime(df["date"], errors="coerce").dt.normalize()
     df["sales"] = pd.to_numeric(df["sales"], errors="coerce")
     df["store_nbr"] = pd.to_numeric(df["store_nbr"], errors="coerce")
@@ -354,73 +356,46 @@ def calculate_dead_stock(data, items):
     df = df.dropna(subset=["date", "sales", "store_nbr", "family"])
     if df.empty:
         return []
-
     df["store_nbr"] = df["store_nbr"].astype(int)
+    df["family"] = df["family"].astype(str)
     reference_date = df["date"].max()
     recent_start = reference_date - pd.Timedelta(days=DEAD_STOCK_LOOKBACK_DAYS - 1)
+    lookback_days = int((reference_date - max(recent_start, df["date"].min())).days) + 1
+
+    keys = ["store_nbr", "family"]
+    first_date = df.groupby(keys)["date"].min()
+    last_sale = df[df["sales"] > 0].groupby(keys)["date"].max()
     recent = df[df["date"] >= recent_start]
+    recent_units = recent.groupby(keys)["sales"].sum()
+    recent_sale_days = recent[recent["sales"] > 0].groupby(keys)["date"].nunique()
+
     results = []
-
     for item in items:
-        product_history = df[
-            (df["store_nbr"] == item.store_nbr)
-            & (df["family"] == str(item.family))
-        ]
-        if product_history.empty:
+        key = (int(item.store_nbr), str(item.family))
+        if key not in first_date.index:
             continue
-
-        recent_product = recent[
-            (recent["store_nbr"] == item.store_nbr)
-            & (recent["family"] == str(item.family))
-        ]
-        if recent_product.empty:
-            recent_product = product_history[
-                product_history["date"] >= recent_start
-            ]
-
-        daily_recent = (
-            recent_product.groupby("date")["sales"]
-            .sum()
-            .sort_index()
-        )
-        positive_dates = product_history.loc[
-            product_history["sales"] > 0, "date"
-        ]
-        last_sale_date = positive_dates.max() if not positive_dates.empty else None
-
-        if last_sale_date is not None:
+        current_stock = safe_float(item.current_stock)
+        last_sale_date = last_sale.get(key)
+        if last_sale_date is not None and not pd.isna(last_sale_date):
             days_since_last_sale = int((reference_date - last_sale_date).days)
         else:
-            # No positive sale in the available history: report only the
-            # observed product-history coverage, not an assumed 90/180 days.
-            days_since_last_sale = int(
-                (reference_date - product_history["date"].min()).days
-            )
-
-        current_stock = safe_float(item.current_stock)
+            last_sale_date = None
+            days_since_last_sale = int((reference_date - first_date[key]).days)
         if current_stock <= 0 or days_since_last_sale < DEAD_STOCK_DAYS_THRESHOLD:
             continue
-
-        average_daily_sales = (
-            float(daily_recent.mean()) if not daily_recent.empty else 0.0
-        )
-        zero_sales_days = int((daily_recent == 0).sum())
+        average_daily_sales = float(recent_units.get(key, 0.0)) / max(lookback_days, 1)
+        zero_sales_days = int(lookback_days - int(recent_sale_days.get(key, 0)))
 
         if days_since_last_sale > 120:
-            suggested_action = "stop_reordering"
-            action_text = "Pause replenishment and review a clearance or transfer."
+            suggested_action, action_text = "stop_reordering", "Pause replenishment and review a clearance or transfer."
         elif days_since_last_sale > 60:
-            suggested_action = "discount"
-            action_text = "Review a controlled discount to release cash and shelf space."
+            suggested_action, action_text = "discount", "Review a controlled discount to release cash and shelf space."
         elif days_since_last_sale > 40:
-            suggested_action = "bundle"
-            action_text = "Consider bundling with a related faster-moving product."
+            suggested_action, action_text = "bundle", "Consider bundling with a related faster-moving product."
         elif current_stock < 30:
-            suggested_action = "keep"
-            action_text = "The remaining quantity is small; review before taking action."
+            suggested_action, action_text = "keep", "The remaining quantity is small; review before taking action."
         else:
-            suggested_action = "review"
-            action_text = "Review placement, seasonality and product condition before deciding."
+            suggested_action, action_text = "review", "Review placement, seasonality and product condition before deciding."
 
         results.append({
             "inventory_id": item.id,
@@ -428,8 +403,9 @@ def calculate_dead_stock(data, items):
             "family": item.family,
             "current_stock": round(current_stock, 2),
             "days_since_last_sale": days_since_last_sale,
-            "avg_daily_sales_90d": round(average_daily_sales, 2),
+            "avg_daily_sales_90d": round(average_daily_sales, 3),
             "zero_sales_days": zero_sales_days,
+            "lookback_days": lookback_days,
             "last_sale_date": last_sale_date.strftime("%Y-%m-%d") if last_sale_date is not None else None,
             "suggested_action": suggested_action,
             "reason": (
@@ -437,7 +413,7 @@ def calculate_dead_stock(data, items):
                 f"in the available history, while {current_stock:g} units remain. "
                 f"{action_text}"
             ),
-            "status": "possible_dead_stock"
+            "status": "possible_dead_stock",
         })
 
     return sorted(results, key=lambda row: row["days_since_last_sale"], reverse=True)
@@ -447,53 +423,55 @@ def calculate_dead_stock(data, items):
 # 4. REORDER RECOMMENDATION REFRESH
 # ============================================================
 
+def _history_by_item(db, model, business_id):
+    """All recommendations of one type for a business, newest first per item."""
+    history = {}
+    for record in (
+        db.query(model).filter(model.business_id == business_id)
+        .order_by(model.created_at.desc()).all()
+    ):
+        history.setdefault(record.inventory_id, []).append(record)
+    return history
+
+
 def refresh_reorder_recommendations(
     db,
     business_id,
     items,
     forecast,
-    settings
+    settings,
+    precomputed=None,
 ):
     """Refresh pending reorder suggestions without recreating decided ones."""
+    import math
+
+    history = _history_by_item(db, ReorderRecommendation, business_id)
     for item in items:
-        result = inventory_risk(
+        result = (precomputed or {}).get(item.id) if precomputed is not None else inventory_risk(
             item, forecast, settings.safety_stock_days, settings.default_lead_time_days
         )
         if not result:
             continue
+        records = history.get(item.id, [])
         quantity = result["reorder_quantity"]
         if quantity is None or quantity <= 0:
-            old_pending = db.query(ReorderRecommendation).filter(
-                ReorderRecommendation.business_id == business_id,
-                ReorderRecommendation.inventory_id == item.id,
-                ReorderRecommendation.status == "pending"
-            ).all()
-            for old in old_pending:
-                old.status = "superseded"
+            for old in records:
+                if old.status == "pending":
+                    old.status = "superseded"
             continue
 
         minimum_order = safe_float(getattr(item, "minimum_order_quantity", None), 0)
         if minimum_order > 0:
             quantity = max(quantity, minimum_order)
         pack = safe_float(getattr(item, "pack_size", None), 0)
-        if pack > 0:
-            import math
-            quantity = math.ceil(quantity / pack) * pack
-        else:
-            import math
-            quantity = math.ceil(quantity)
+        quantity = math.ceil(quantity / pack) * pack if pack > 0 else math.ceil(quantity)
 
-        latest = db.query(ReorderRecommendation).filter(
-            ReorderRecommendation.business_id == business_id,
-            ReorderRecommendation.inventory_id == item.id
-        ).order_by(ReorderRecommendation.created_at.desc()).first()
-
+        latest = records[0] if records else None
         if latest and latest.status == "pending":
-            recommendation = latest
-            recommendation.current_stock = result["current_stock"]
-            recommendation.expected_demand = result["expected_demand"]
-            recommendation.safety_stock = result["safety_stock"]
-            recommendation.reorder_quantity = quantity
+            latest.current_stock = result["current_stock"]
+            latest.expected_demand = result["expected_demand"]
+            latest.safety_stock = result["safety_stock"]
+            latest.reorder_quantity = quantity
         elif (
             latest and latest.status != "pending"
             and abs(safe_float(latest.current_stock) - result["current_stock"]) < 0.01
@@ -523,52 +501,35 @@ def refresh_pricing_recommendations(
     if target_margin <= 0 or target_margin >= 100 or maximum_change <= 0:
         return
 
+    history = _history_by_item(db, PricingRecommendation, business_id)
+
+    def supersede(item):
+        for old in history.get(item.id, []):
+            if old.status == "pending":
+                old.status = "superseded"
+
     for item in items:
         cost = safe_float(item.unit_cost)
         current_price = safe_float(item.selling_price)
         if cost <= 0 or current_price <= 0:
-            old_pending = db.query(PricingRecommendation).filter(
-                PricingRecommendation.business_id == business_id,
-                PricingRecommendation.inventory_id == item.id,
-                PricingRecommendation.status == "pending"
-            ).all()
-            for old in old_pending:
-                old.status = "superseded"
+            supersede(item)
             continue
 
         current_margin = ((current_price - cost) / current_price) * 100
         if current_margin >= target_margin:
-            old_pending = db.query(PricingRecommendation).filter(
-                PricingRecommendation.business_id == business_id,
-                PricingRecommendation.inventory_id == item.id,
-                PricingRecommendation.status == "pending"
-            ).all()
-            for old in old_pending:
-                old.status = "superseded"
+            supersede(item)
             continue
 
         margin_floor = cost / (1 - target_margin / 100)
         minimum_price = max(margin_floor, current_price * (1 - maximum_change))
         maximum_price = current_price * (1 + maximum_change)
         if minimum_price > maximum_price:
-            old_pending = db.query(PricingRecommendation).filter(
-                PricingRecommendation.business_id == business_id,
-                PricingRecommendation.inventory_id == item.id,
-                PricingRecommendation.status == "pending"
-            ).all()
-            for old in old_pending:
-                old.status = "superseded"
+            supersede(item)
             continue
 
         recommended_price = min(max(margin_floor, minimum_price), maximum_price)
         if abs(recommended_price - current_price) < 0.01:
-            old_pending = db.query(PricingRecommendation).filter(
-                PricingRecommendation.business_id == business_id,
-                PricingRecommendation.inventory_id == item.id,
-                PricingRecommendation.status == "pending"
-            ).all()
-            for old in old_pending:
-                old.status = "superseded"
+            supersede(item)
             continue
 
         current_margin = ((current_price - cost) / current_price) * 100
@@ -578,10 +539,8 @@ def refresh_pricing_recommendations(
             "Demand elasticity has not been estimated."
         )
 
-        latest = db.query(PricingRecommendation).filter(
-            PricingRecommendation.business_id == business_id,
-            PricingRecommendation.inventory_id == item.id
-        ).order_by(PricingRecommendation.created_at.desc()).first()
+        records = history.get(item.id, [])
+        latest = records[0] if records else None
 
         if latest and latest.status == "pending":
             recommendation = latest
@@ -694,7 +653,7 @@ def refresh_business_intelligence(db, user):
     Alerts are created only when the supporting evidence exists and are
     deactivated when that evidence disappears.
     """
-    from api.forecast_service import ForecastUnavailable, get_forecast_run, forecast_frame
+    from api.forecast_service import ForecastUnavailable, get_forecast_run, forecast_frame, operational_start
     from api.intelligence import inventory_horizon, index_forecast, unit_sales_available
 
     upload, data = get_ready_data(db, user)
@@ -711,7 +670,7 @@ def refresh_business_intelligence(db, user):
     if sales_history_available:
         try:
             run = get_forecast_run(db, upload)
-            forecast = forecast_frame(run, horizon)
+            forecast = forecast_frame(run, horizon, start=operational_start(run))
         except ForecastUnavailable as error:
             forecast_error = str(error)
     if sales_history_available and not units:
@@ -727,7 +686,8 @@ def refresh_business_intelligence(db, user):
     if inventory_available and unit_forecast_available:
         indexed = index_forecast(forecast)
         risk_data = calculate_inventory_metrics(items, indexed, settings.safety_stock_days, settings.default_lead_time_days)
-        refresh_reorder_recommendations(db, user.business_id, items, indexed, settings)
+        refresh_reorder_recommendations(db, user.business_id, items, indexed, settings,
+                                        precomputed=risk_data.get("results_by_item"))
 
     observed_history_days = (
         int(pd.to_datetime(data["date"], errors="coerce").dropna().dt.normalize().nunique())
@@ -751,9 +711,12 @@ def refresh_business_intelligence(db, user):
     def where(store):
         return labels.get(int(store), f"store {store}") if store is not None else "the business"
 
+    existing_alerts = {a.alert_key: a for a in db.query(Alert).filter(Alert.business_id == business_id).all()}
+
     def alert(key, kind, severity, title, message, store=None, product=None):
         keys.add(key)
-        create_alert(db, business_id, key, kind, severity, title, message, store, product)
+        create_alert(db, business_id, key, kind, severity, title, message, store, product,
+                     existing_by_key=existing_alerts)
 
     for item in risk_data["stockout_results"][:MAX_ITEM_ALERTS_PER_TYPE]:
         cover = item.get("days_of_cover")
@@ -932,6 +895,7 @@ def get_business_performance(
         "mae": evaluation.get("mae"), "wape": evaluation.get("wape"),
         "baseline_mae": evaluation.get("baseline_mae"), "baseline_wape": evaluation.get("baseline_wape"),
         "improvement_pct": evaluation.get("improvement_pct"),
+        "period_wape": evaluation.get("period_wape"), "baseline_period_wape": evaluation.get("baseline_period_wape"),
     }
     daily = (
         selected.groupby("date", as_index=False)[["actual_sales", "forecast_sales", "baseline_sales"]].sum()
@@ -953,6 +917,11 @@ def get_business_performance(
             "training_rows": run.get("training_rows"),
             "evaluation_rows": run.get("evaluation_rows_count"),
             "band_coverage_pct": evaluation.get("band_coverage_pct"),
+            "noise_floor_wape": evaluation.get("noise_floor_wape"),
+            "mean_daily_units_per_series": evaluation.get("mean_daily_units_per_series"),
+            "model_configuration": evaluation.get("model_configuration"),
+            "slow_mover_rule": evaluation.get("slow_mover_rule"),
+            "selection": evaluation.get("selection"),
             "baseline_method": evaluation.get("baseline_method"),
             "model_name": run.get("model"),
         },

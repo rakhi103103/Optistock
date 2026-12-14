@@ -222,7 +222,9 @@ function capabilityTone(state) {
 }
 
 export default function UploadPage() {
-  const { markets, setSelectedCity, uploadWorkflow, setUploadWorkflow, reloadAppData } = useAppData();
+  const { markets, setSelectedCity, uploadWorkflow, setUploadWorkflow, reloadAppData, data_source, date_max } = useAppData();
+  const hasHistory = data_source === 'business_upload';
+  const [appendHistory, setAppendHistory] = useState(() => new URLSearchParams(window.location.search).get('mode') === 'append');
   const toast = useToast();
   const navigate = useNavigate();
   const fileInputRef = useRef(null);
@@ -459,13 +461,18 @@ export default function UploadPage() {
         return;
       }
 
-      const processed = await api.processDataset(datasetId);
+      const processed = await api.processDataset(datasetId, hasHistory && appendHistory ? 'append' : 'replace');
       setProcessing(processed);
       if (processed?.status !== 'processed') {
         throw new Error(processed?.message || 'Business data processing did not complete.');
       }
 
-      toast.success('Your confirmed business data was processed successfully.');
+      if (processed?.history_merge?.status === 'appended') {
+        toast.success(`Added to your history: ${processed.history_merge.history_start} – ${processed.history_merge.history_end}.`);
+        if (processed.history_merge.warning) toast.error(processed.history_merge.warning);
+      } else {
+        toast.success('Your confirmed business data was processed successfully.');
+      }
     } catch (error) {
       setPageError(displayError(error));
       toast.error(displayError(error));
@@ -916,6 +923,16 @@ export default function UploadPage() {
               Confirm and process
             </h2>
             <p className="muted">OptiStock will validate the selected fields and create canonical business data only for supported file types. Reference and unknown files remain preserved and are not silently merged.</p>
+            {hasHistory && (
+              <label className="row gap-8 small" style={{ alignItems: 'flex-start' }}>
+                <input type="checkbox" checked={appendHistory} onChange={(e) => setAppendHistory(e.target.checked)} disabled={busy} />
+                <span>
+                  <strong>Add to my existing sales history</strong> (history currently ends {date_max || 'at an earlier date'}).
+                  Use this for newer sales: days from the new file&apos;s first date onward are replaced by the new data and earlier history is kept.
+                  Leave unticked to replace the whole history with these files.
+                </span>
+              </label>
+            )}
             <button type="button" className="btn btn-primary" onClick={confirmAndProcess} disabled={busy}>
               {busy ? 'Validating and processing...' : 'Confirm mappings and process data'}
             </button>
@@ -976,6 +993,49 @@ export default function UploadPage() {
           </section>
         </>
       )}
+      <UploadHistory refreshKey={processing?.processed_upload_id || ''} />
     </>
+  );
+}
+
+
+/** Files this business has uploaded, newest first (Uploads and Data Management). */
+function UploadHistory({ refreshKey }) {
+  const [rows, setRows] = useState(null);
+  useEffect(() => {
+    let active = true;
+    api.getUploads().then((data) => active && setRows(Array.isArray(data) ? data : [])).catch(() => active && setRows([]));
+    return () => { active = false; };
+  }, [refreshKey]);
+  if (!rows || rows.length === 0) return null;
+  return (
+    <section className="card stack-12">
+      <h2 className="section-title">Upload history</h2>
+      <div className="table-wrap">
+        <table className="table">
+          <caption className="sr-only">Uploaded and processed files</caption>
+          <thead>
+            <tr>
+              <th scope="col">Uploaded</th>
+              <th scope="col">File</th>
+              <th scope="col">Detected as</th>
+              <th scope="col">Status</th>
+              <th scope="col" className="num">Rows accepted</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.slice(0, 30).map((row) => (
+              <tr key={row.upload_id}>
+                <td className="small">{new Date(row.created_at).toLocaleString()}</td>
+                <td>{row.file_name}{row.is_active_sales_history ? <span className="badge status-approved" style={{ marginLeft: 8 }}>In use</span> : null}</td>
+                <td className="small">{(row.file_role || 'unknown').replaceAll('_', ' ')}</td>
+                <td className="small">{row.status}</td>
+                <td className="num">{formatNumber(row.rows_accepted)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </section>
   );
 }

@@ -52,8 +52,8 @@ export const reviewDataset = (datasetId) =>
 export const mapDatasetFiles = (datasetId) =>
   request('POST', `/upload/dataset/${id(datasetId)}/map`, { timeoutMs: 120000 });
 
-export const processDataset = (datasetId) =>
-  request('POST', `/upload/dataset/${id(datasetId)}/process`, { timeoutMs: 600000 });
+export const processDataset = (datasetId, mode = 'replace') =>
+  request('POST', `/upload/dataset/${id(datasetId)}/process`, { timeoutMs: 600000, query: { mode } });
 
 export const confirmMapping = (body) => request('POST', '/upload/mapping', { body });
 export const confirmDatasetMapping = (datasetId, body) =>
@@ -75,16 +75,26 @@ export async function getDashboardSummary(query = {}) {
   let forecast = null;
   let forecastError = null;
   if (dashboard?.sales_available) {
+    const fromToday = dashboard?.freshness?.forecast_from_today_recommended === true || dashboard?.freshness?.is_stale === true;
+    const ask = (start) => request('GET', '/business/forecast', { ...MODEL, query: {
+      horizon: 14,
+      start,
+      ...(query.store_nbr !== '' && query.store_nbr != null ? { store_nbr: query.store_nbr } : {}),
+      ...(query.family ? { family: query.family } : {}),
+    }});
     try {
-      forecast = await request('GET', '/business/forecast', { ...MODEL, query: {
-        horizon: 14,
-        ...(query.store_nbr !== '' && query.store_nbr != null ? { store_nbr: query.store_nbr } : {}),
-        ...(query.family ? { family: query.family } : {}),
-      }});
-    } catch (error) { forecast = null; forecastError = error; }
+      forecast = await ask(fromToday ? 'today' : 'last_record');
+    } catch (error) {
+      forecastError = error;
+      if (fromToday) {
+        // Too old to reach today: fall back to the period after the last record.
+        try { forecast = await ask('last_record'); forecastError = null; } catch (again) { forecastError = again; }
+      }
+    }
   }
   const points = [
     ...(forecast?.history || []).slice(-60).map((p) => ({ date: p.date, actual_sales: p.actual_sales, forecast_sales: null })),
+    ...(forecast?.gap_points || []).map((p) => ({ date: p.date, actual_sales: null, forecast_sales: p.forecast_sales, lower_bound: p.lower_bound, upper_bound: p.upper_bound })),
     ...(forecast?.points || []).map((p) => ({ date: p.date, actual_sales: null, forecast_sales: p.forecast_sales, lower_bound: p.lower_bound, upper_bound: p.upper_bound })),
   ];
   return {
@@ -97,12 +107,15 @@ export async function getDashboardSummary(query = {}) {
     },
     sales_measure: forecast?.sales_measure || dashboard?.sales_measure || 'units',
     forecast_series: points,
+    forecast_start: forecast?.forecast_start || null,
+    forecast_from_today: forecast?.start === 'today',
     forecast_error: forecastError,
     business_summary: dashboard,
   };
 }
 export const getForecast = (query = {}) => request('GET', '/business/forecast', { ...MODEL, query: {
   horizon: query.horizon_days || query.horizon || 14,
+  start: query.start || 'last_record',
   ...(query.store_nbr !== '' && query.store_nbr != null ? { store_nbr: query.store_nbr } : {}),
   ...(query.family ? { family: query.family } : {}),
 }});

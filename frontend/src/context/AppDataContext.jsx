@@ -61,6 +61,13 @@ export function AppDataProvider({ children }) {
     return {
       storeLabel,
       default_store_nbr: filters.default_store_nbr ?? null,
+      // Products actually sold at a store; '' / unknown store -> all products.
+      familiesForStore: (storeNbr) => {
+        const all = Array.isArray(filters.families) ? filters.families : [];
+        const byStore = filters.families_by_store || {};
+        if (storeNbr === '' || storeNbr == null) return all;
+        return byStore[String(storeNbr)] || all;
+      },
       default_family: filters.default_family ?? null,
       data_source: filters.source || null,
       markets: data.markets || [], market: null, selectedCity, setSelectedCity,

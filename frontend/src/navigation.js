@@ -13,7 +13,7 @@ export const NAV_SECTIONS = [
   {
     title: 'Stock',
     items: [
-      { path: '/inventory', label: 'Inventory risk', icon: 'box', roles: ANY },
+      { path: '/inventory', label: 'Inventory & risk', icon: 'box', roles: ANY },
       { path: '/reorder', label: 'Reorder', icon: 'cart', roles: ANY },
       { path: '/dead-stock', label: 'Dead stock', icon: 'archive', roles: ANY },
       { path: '/suppliers', label: 'Suppliers', icon: 'truck', roles: ANY },

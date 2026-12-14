@@ -31,10 +31,10 @@ from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, Text
 
 from api import config as settings
 from api.saas import Base, engine, read_business_data
-from src.forecasting.business import MAX_FORECAST_HORIZON, MODEL_HORIZON, forecast_business
+from src.forecasting.business import MAX_EXTENDED_HORIZON, MAX_FORECAST_HORIZON, MODEL_HORIZON, forecast_business
 from src.forecasting.metrics import mae, wape
 
-MODEL_VERSION = "hgbr-v2"
+MODEL_VERSION = "hgbr-v4-origin"
 MODEL_DIR = settings.DATA_DIR / "models"
 
 
@@ -68,12 +68,46 @@ class ForecastUnavailable(ValueError):
     """The business data cannot support a forecast (message is user-facing)."""
 
 
-def _signature(upload) -> str:
+def _signature_file(upload) -> str:
     try:
         stat = os.stat(upload.mapped_path)
         return f"{int(stat.st_mtime)}:{stat.st_size}"
     except (OSError, TypeError):
         return "missing"
+
+
+_last_dates: dict[str, pd.Timestamp] = {}
+
+
+def _last_record_date(upload):
+    file_signature = f"{upload.id}|{_signature_file(upload)}"
+    if file_signature not in _last_dates:
+        try:
+            dates = pd.read_csv(upload.mapped_path, usecols=["date"])["date"]
+            _last_dates[file_signature] = pd.to_datetime(dates, errors="coerce").max().normalize()
+        except Exception:
+            _last_dates[file_signature] = None
+    return _last_dates[file_signature]
+
+
+def today():
+    return pd.Timestamp(datetime.utcnow().date())
+
+
+def needed_horizon(upload) -> int:
+    """Days after the last record to forecast: 28, or enough to reach today + 28.
+
+    Rounded up to two-week steps so the model is retrained at most every two
+    weeks while a dataset gets older.
+    """
+    last = _last_record_date(upload)
+    gap = max(0, int((today() - last).days)) if last is not None and not pd.isna(last) else 0
+    wanted = max(MAX_FORECAST_HORIZON, gap + MAX_FORECAST_HORIZON)
+    return int(min(MAX_EXTENDED_HORIZON, int(np.ceil(wanted / 14.0)) * 14))
+
+
+def _signature(upload) -> str:
+    return f"{_signature_file(upload)}|h{needed_horizon(upload)}"
 
 
 def _key(upload) -> str:
@@ -156,7 +190,7 @@ def get_forecast_run(db, upload, force: bool = False) -> dict:
         run_id = str(uuid.uuid4())
         started = datetime.utcnow()
         try:
-            result = forecast_business(data, MAX_FORECAST_HORIZON, max_panel_rows=settings.MAX_FORECAST_PANEL_ROWS)
+            result = forecast_business(data, needed_horizon(upload), max_panel_rows=settings.MAX_FORECAST_PANEL_ROWS)
         except ValueError as error:
             record = ForecastRun(
                 id=run_id, business_id=upload.business_id, upload_id=upload.id,
@@ -242,19 +276,48 @@ def load_artifacts(run: dict, business_id):
 # Slicing helpers shared by the API modules
 # ------------------------------------------------------------------
 
-def forecast_frame(run: dict, horizon: int | None = None, store_nbr=None, family=None) -> pd.DataFrame:
+def forecast_frame(run: dict, horizon: int | None = None, store_nbr=None, family=None, start=None) -> pd.DataFrame:
+    """Forecast rows, optionally from `start` (a date) for `horizon` days."""
     frame = pd.DataFrame(run.get("forecast") or [])
     if frame.empty:
         return pd.DataFrame(columns=["date", "store_nbr", "family", "predicted_sales", "baseline_sales", "lower_bound", "upper_bound"])
     frame["date"] = pd.to_datetime(frame["date"])
+    first = frame["date"].min() if start is None else max(pd.Timestamp(start).normalize(), frame["date"].min())
+    frame = frame[frame["date"] >= first]
     if horizon:
-        first = frame["date"].min()
         frame = frame[frame["date"] <= first + pd.Timedelta(days=int(horizon) - 1)]
     if store_nbr is not None:
         frame = frame[frame["store_nbr"] == int(store_nbr)]
     if family:
         frame = frame[frame["family"].astype(str) == str(family)]
     return frame.reset_index(drop=True)
+
+
+def forecast_coverage(run: dict):
+    """(first forecast day, last forecast day) of a run."""
+    rows = run.get("forecast") or []
+    if not rows:
+        return None, None
+    dates = [row["date"] for row in rows]
+    return pd.Timestamp(min(dates)), pd.Timestamp(max(dates))
+
+
+def operational_start(run: dict):
+    """First day for stock calculations: today when the run reaches it.
+
+    Current stock describes today, so demand is taken from today onward. If the
+    sales history is so old that the run cannot reach today, the window starts
+    the day after the last record (and the UI shows a freshness warning).
+    """
+    first, last = forecast_coverage(run)
+    if first is None:
+        return None
+    now = today()
+    if now <= first:
+        return first
+    if now + pd.Timedelta(days=13) <= last:
+        return now
+    return first
 
 
 def evaluation_frame(run: dict, store_nbr=None, family=None) -> pd.DataFrame:
@@ -271,12 +334,17 @@ def evaluation_frame(run: dict, store_nbr=None, family=None) -> pd.DataFrame:
 
 def metrics_for(frame: pd.DataFrame) -> dict:
     if frame is None or frame.empty:
-        return {"mae": None, "wape": None, "baseline_mae": None, "baseline_wape": None, "improvement_pct": None}
+        return {"mae": None, "wape": None, "baseline_mae": None, "baseline_wape": None, "improvement_pct": None,
+                "period_wape": None, "baseline_period_wape": None}
     actual = frame["actual_sales"]
     total = float(actual.sum())
     model_wape = float(wape(actual, frame["forecast_sales"])) if total > 0 else None
     base_wape = float(wape(actual, frame["baseline_sales"])) if total > 0 else None
+    period = frame.groupby(["store_nbr", "family"])[["actual_sales", "forecast_sales", "baseline_sales"]].sum()
+    period_total = float(period["actual_sales"].sum())
     return {
+        "period_wape": round(float((period["actual_sales"] - period["forecast_sales"]).abs().sum() / period_total * 100), 4) if period_total > 0 else None,
+        "baseline_period_wape": round(float((period["actual_sales"] - period["baseline_sales"]).abs().sum() / period_total * 100), 4) if period_total > 0 else None,
         "mae": round(float(mae(actual, frame["forecast_sales"])), 4),
         "wape": round(model_wape, 4) if model_wape is not None else None,
         "baseline_mae": round(float(mae(actual, frame["baseline_sales"])), 4),

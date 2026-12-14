@@ -4,6 +4,7 @@ import FilterBar from '../components/FilterBar.jsx';
 import DataTable from '../components/DataTable.jsx';
 import Tabs from '../components/Tabs.jsx';
 import ExplainDrawer from '../components/ExplainDrawer.jsx';
+import StockOnHand from '../components/StockOnHand.jsx';
 import { RiskBadge, AssumedBadge } from '../components/Badges.jsx';
 import * as api from '../api/endpoints.js';
 import { useList } from '../hooks/useList.js';
@@ -13,7 +14,8 @@ import { formatScore, formatUnits, humanize } from '../utils/format.js';
 import { RISK_LEVELS } from '../utils/constants.js';
 
 const TABS = [
-  { value: 'all', label: 'All' },
+  { value: 'stock', label: 'Stock on hand' },
+  { value: 'all', label: 'All risks' },
   { value: 'stockout', label: 'Stockout risk' },
   { value: 'overstock', label: 'Overstock risk' },
 ];
@@ -41,7 +43,7 @@ export default function InventoryPage() {
   const list = useList(
     api.getInventoryRisk,
     // risk_type is a proposed query name, not yet in the contract (see README).
-    { store_nbr: filters.store_nbr, family: filters.family, risk_level: riskLevel, risk_type: tab === 'all' ? undefined : tab },
+    { store_nbr: filters.store_nbr, family: filters.family, risk_level: riskLevel, risk_type: tab === 'all' || tab === 'stock' ? undefined : tab },
     { sort_by: sortFor, sort_dir: 'desc' }
   );
 
@@ -75,7 +77,7 @@ export default function InventoryPage() {
 
   return (
     <>
-      <PageHeader title="Inventory risk" description="Find what may run out and what is piling up. Select a row to see why." />
+      <PageHeader title="Inventory" description="Stock on hand, and what may run out or pile up. Select a risk row to see why." />
       <FilterBar
         fields={['store_nbr', 'family']}
         extra={
@@ -93,6 +95,9 @@ export default function InventoryPage() {
         }
       />
       <Tabs label="Risk type" options={TABS} value={tab} onChange={changeTab} />
+      {tab === 'stock' ? (
+        <StockOnHand storeFilter={filters.store_nbr} familyFilter={filters.family} />
+      ) : (
       <DataTable
         list={list}
         columns={columns}
@@ -102,6 +107,7 @@ export default function InventoryPage() {
         onRowClick={(r) => setExplain({ store_nbr: r.store_nbr, family: r.family, date: forecast_start })}
         rowLabel={(r) => `${storeLabel(r.store_nbr)}, ${r.family}, ${r.risk_level || 'unknown'} risk. Open explanation.`}
       />
+      )}
       <ExplainDrawer target={explain} onClose={() => setExplain(null)} />
     </>
   );

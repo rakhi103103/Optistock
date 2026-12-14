@@ -257,3 +257,49 @@ real business data will differ.
   for tens of thousands of rows, minutes for millions); later requests reuse it.
 * Supplier on-time metrics require receipt history with dates.
 * The frontend bundle is ~710 kB (works; code-splitting is a possible later improvement).
+
+---
+
+## 9. Second round (14 Dec 2026, evening): model quality, stale data, speed
+
+| # | Problem reported / found | Root cause | Fix |
+|---|---|---|---|
+| 27 | Model no better than the baseline on sparse data (WAPE 167 % vs 165.7 %) | The original "slow-mover rule" replaced the ML prediction by the 28-day average whenever that average was < 1 unit/day, i.e. for almost every product in a sparse business, so the model *was* the baseline | Rule kept only if validation shows it helps; Poisson-loss HGBR configurations; configuration chosen on a validation window before the test window (never on the test) by daily **and** 16-day accuracy |
+| 28 | Forecasts used information up to 16 days old only | All history features were shifted 16 days | Forecast-origin features: demand levels as of the forecast start (7/28/91-day means, sale frequency, same weekday, product-across-stores and store levels) plus "days ahead"; lag features that would not exist at forecast time are hidden in training and prediction alike (no leakage) |
+| 29 | Daily WAPE misread for slow-moving items | With ~0.3 units/day even a perfect demand-rate forecast scores ~110–120 % daily WAPE | Performance page also reports the 16-day demand error per product/store (what reordering depends on) and the "noise floor" (best achievable daily WAPE) |
+| 30 | Old data forecast "the next days" from months ago | Forecast always started after the last record | Two options: **from the last record** (accuracy measured) or **from today** (gap days shown as model estimates), plus **Forecast until** date; dashboard and stock calculations start from today when the data is stale; newer sales can be **appended** to the history |
+| 31 | Dashboard risk cards stuck on "Loading…" | Metrics refresh 8 s and repeated by the alerts call; dead-stock check scanned all sales per item; one DB query per item | Vectorised dead stock and risk, batched recommendation/alert loading, background model training right after processing: refresh 8 s → 0.4 s |
+| 32 | What-If "Inventory item not found" | Product without a stock record (and the duplicate-identity bug #25) | Demand/revenue/profit still simulated; stock results marked unavailable with an explanation |
+| 33 | No Inventory page although the brief lists one | Backend endpoints existed without a screen | Inventory page: **Stock on hand** tab (search, adjust stock, add item) next to the risk tabs |
+| 34 | Business-wide forecast band absurdly wide | Per-series bands were summed | Independent-error combination |
+| 35 | Upload history not visible | — | Upload history table on the Upload page |
+
+Measured on synthetic data (16-day hold-out, after the fixes):
+
+| Dataset | Daily WAPE model / baseline / floor | 16-day total WAPE model / baseline |
+|---|---|---|
+| Sparse 62 days (like the reported business) | 127 % / 132 % / 118 % | 41 % / 47 % |
+| Sparse 1 year | 113 % / 114 % / 109 % | 31 % / 38 % |
+| Two-year demo business | 39 % / 52 % / 37 % | 11 % / 34 % |
+| Favorita-shaped | 13 % / 16 % / 11 % | 4 % / 4.5 % |
+
+Tests: 16 passed (SQLite), 9 end-to-end passed on PostgreSQL 16, 16 passed on
+pandas 2.2.3 / scikit-learn 1.5.2; browser runs on the demo and on a sparse
+stale business with no console errors and no HTTP 5xx. New test cases: Excel
+upload, forecast from today on 30-day-old data, appending newer sales, What-If
+without a stock record, manual stock adjustment changing risk.
+
+## 10. Supermarket dataset and recent-but-not-current data (14 Dec 2026)
+
+* `tests/generate_supermarket.py`: two-year Indian supermarket chain (5 stores, 68 products,
+  dairy/produce/bakery/staples/beverages/snacks/frozen/household/personal care/festive), ending
+  yesterday or N days ago. Different column names on purpose (`bill_date`, `store_code`, `sku`,
+  `qty_sold`, `mrp`, `on_hand_qty`, `vendor_code`, `link_id` ...).
+* Fixed: a product–supplier file whose own key is not named like an ID (`link_id`) was not
+  recognised, so lead times/suppliers were missing; `store_format` was mistaken for a store ID.
+* Fixed: data 2–14 days old was not flagged, so the dashboard forecast started in the past while
+  stock maths started today. Now any gap > 1 day makes the dashboard forecast from today, with
+  an information notice; the Forecast page offers "Forecast from today".
+* Result with data 10 days old: WAPE 22.5 % vs baseline 31.6 %; 16-day planning error 12.5 % vs
+  21.4 %; stock risk and reorder dates start today. Ending yesterday: 20.7 % vs 27.4 %.
+* Tests: 17 passed (new: supermarket two years, 10 days old); browser run without errors.
