@@ -31,6 +31,9 @@ from src.forecasting.business import forecast_business
 
 
 router = APIRouter(prefix="/api")
+class DecisionBody(BaseModel):
+    decision: str = Field(min_length=1, max_length=20)
+    note: Optional[str] = Field(default=None, max_length=1000)
 
 
 # ============================================================
@@ -474,7 +477,43 @@ def paginate_rows(rows, query, filter_keys=()):
         "page": page,
         "page_size": page_size
     }
+@router.post("/reorder/{recommendation_id}/decision")
+def decide_reorder(
+    recommendation_id: str,
+    body: DecisionBody,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db)
+):
+    decision = body.decision.strip().lower()
 
+    if decision not in ("approved", "rejected"):
+        fail(422, "Decision must be approved or rejected.")
+
+    if user.role not in ("owner", "manager"):
+        fail(403, "Your role cannot decide reorder recommendations.")
+
+    recommendation = db.query(ReorderRecommendation).filter(
+        ReorderRecommendation.id == recommendation_id,
+        ReorderRecommendation.business_id == user.business_id
+    ).first()
+
+    if not recommendation:
+        fail(404, "Reorder recommendation not found.")
+
+    if recommendation.status != "pending":
+        fail(409, "This reorder recommendation has already been decided.")
+
+    recommendation.status = decision
+    recommendation.decision_note = body.note
+
+    db.commit()
+
+    return {
+        "status": decision,
+        "recommendation_id": recommendation.id,
+        "decision": decision,
+        "note": recommendation.decision_note
+    }
 
 def require_owner(user):
     if user.role != "owner":
@@ -560,6 +599,7 @@ def get_inventory_risk(
 # REORDER RECOMMENDATIONS
 # ============================================================
 
+
 @router.get("/reorder/recommendations")
 def get_reorder_recommendations(
     horizon: int = Query(16, ge=1, le=28),
@@ -575,59 +615,189 @@ def get_reorder_recommendations(
     db: Session = Depends(get_db)
 ):
     upload, data = get_ready_data(db, user)
-    inventory = db.query(Inventory).filter(Inventory.business_id == user.business_id).all()
+
+    inventory = db.query(Inventory).filter(
+        Inventory.business_id == user.business_id
+    ).all()
+
+    pagination = {
+        "page": page,
+        "page_size": page_size,
+        "sort_by": sort_by,
+        "sort_dir": sort_dir,
+        "search": search
+    }
+
     if not inventory:
-        return {**paginate_rows([], {"page": page, "page_size": page_size, "sort_by": sort_by, "sort_dir": sort_dir, "search": search}), "availability": {"available": False, "reason": "Upload or enter current inventory before calculating reorder quantities."}}
+        return {
+            **paginate_rows([], pagination),
+            "availability": {
+                "available": False,
+                "reason": "Upload or enter current inventory before calculating reorder quantities."
+            }
+        }
+
     if upload is None or data.empty:
-        return {**paginate_rows([], {"page": page, "page_size": page_size, "sort_by": sort_by, "sort_dir": sort_dir, "search": search}), "availability": {"available": False, "reason": "Reorder quantities require validated unit-sales history and a trained demand forecast."}}
+        return {
+            **paginate_rows([], pagination),
+            "availability": {
+                "available": False,
+                "reason": "Reorder quantities require validated unit-sales history and a trained demand forecast."
+            }
+        }
+
     settings = get_assumptions(db, user.business_id)
+
     try:
+        # Train and generate the business forecast only once.
         forecast = get_forecast_for_inventory(data, horizon)
+
     except Exception as error:
-        return {**paginate_rows([], {"page": page, "page_size": page_size, "sort_by": sort_by, "sort_dir": sort_dir, "search": search}), "availability": {"available": False, "reason": str(error)}}
+        return {
+            **paginate_rows([], pagination),
+            "availability": {
+                "available": False,
+                "reason": str(error)
+            }
+        }
+
+    # Index forecasts by store and family once.
+    # This avoids scanning the complete forecast for every inventory item.
+    forecast_lookup = {}
+
+    for (store, product_family), group in forecast.groupby(
+        ["store_nbr", "family"],
+        sort=False
+    ):
+        forecast_lookup[
+            (int(store), str(product_family))
+        ] = group
+
+    inventory_ids = [item.id for item in inventory]
+
+    # Fetch recommendation history in one query instead of querying
+    # the database separately for every inventory item.
+    existing_recommendations = (
+        db.query(ReorderRecommendation)
+        .filter(
+            ReorderRecommendation.business_id == user.business_id,
+            ReorderRecommendation.inventory_id.in_(inventory_ids)
+        )
+        .order_by(ReorderRecommendation.created_at.desc())
+        .all()
+    )
+
+    recommendations_by_inventory = {}
+
+    for recommendation in existing_recommendations:
+        recommendations_by_inventory.setdefault(
+            recommendation.inventory_id, []
+        ).append(recommendation)
+
     rows = []
 
     for item in inventory:
-        risk = inventory_risk(item, forecast, settings.safety_stock_days, settings.default_lead_time_days)
-        if not risk or risk["reorder_quantity"] is None or risk["reorder_quantity"] <= 0:
-            pending_old = db.query(ReorderRecommendation).filter(
-                ReorderRecommendation.business_id == user.business_id,
-                ReorderRecommendation.inventory_id == item.id,
-                ReorderRecommendation.status == "pending"
-            ).all()
+
+        item_forecast = forecast_lookup.get(
+            (int(item.store_nbr), str(item.family))
+        )
+
+        if item_forecast is None:
+            risk = None
+        else:
+            risk = inventory_risk(
+                item,
+                item_forecast,
+                settings.safety_stock_days,
+                settings.default_lead_time_days
+            )
+
+        item_history = recommendations_by_inventory.get(
+            item.id, []
+        )
+
+        latest = item_history[0] if item_history else None
+
+        pending_old = [
+            record for record in item_history
+            if record.status == "pending"
+        ]
+
+        if (
+            not risk
+            or risk["reorder_quantity"] is None
+            or risk["reorder_quantity"] <= 0
+        ):
             for old in pending_old:
                 old.status = "superseded"
             continue
+
         quantity = float(risk["reorder_quantity"])
-        minimum_order = float(item.minimum_order_quantity) if item.minimum_order_quantity and item.minimum_order_quantity > 0 else None
-        pack_size = float(item.pack_size) if item.pack_size and item.pack_size > 0 else None
+
+        minimum_order = (
+            float(item.minimum_order_quantity)
+            if item.minimum_order_quantity
+            and item.minimum_order_quantity > 0
+            else None
+        )
+
+        pack_size = (
+            float(item.pack_size)
+            if item.pack_size and item.pack_size > 0
+            else None
+        )
+
         if minimum_order:
             quantity = max(quantity, minimum_order)
+
         if pack_size:
-            quantity = float(np.ceil(quantity / pack_size) * pack_size)
+            quantity = float(
+                np.ceil(quantity / pack_size) * pack_size
+            )
         else:
             quantity = float(np.ceil(quantity))
 
-        latest = db.query(ReorderRecommendation).filter(
-            ReorderRecommendation.business_id == user.business_id,
-            ReorderRecommendation.inventory_id == item.id
-        ).order_by(ReorderRecommendation.created_at.desc()).first()
         if latest and latest.status == "pending":
             recommendation = latest
             recommendation.current_stock = risk["current_stock"]
             recommendation.expected_demand = risk["expected_demand"]
             recommendation.safety_stock = risk["safety_stock"]
             recommendation.reorder_quantity = quantity
-        elif latest and latest.status != "pending" and abs(float(latest.current_stock or 0) - risk["current_stock"]) < 0.01 and abs(float(latest.reorder_quantity or 0) - quantity) < 0.01:
+
+        elif (
+            latest
+            and latest.status != "pending"
+            and abs(
+                float(latest.current_stock or 0)
+                - risk["current_stock"]
+            ) < 0.01
+            and abs(
+                float(latest.reorder_quantity or 0)
+                - quantity
+            ) < 0.01
+        ):
             recommendation = latest
+
         else:
             recommendation = ReorderRecommendation(
-                id=str(uuid.uuid4()), business_id=user.business_id, inventory_id=item.id,
-                store_nbr=item.store_nbr, family=item.family, current_stock=risk["current_stock"],
-                expected_demand=risk["expected_demand"], safety_stock=risk["safety_stock"],
-                reorder_quantity=quantity, status="pending"
+                id=str(uuid.uuid4()),
+                business_id=user.business_id,
+                inventory_id=item.id,
+                store_nbr=item.store_nbr,
+                family=item.family,
+                current_stock=risk["current_stock"],
+                expected_demand=risk["expected_demand"],
+                safety_stock=risk["safety_stock"],
+                reorder_quantity=quantity,
+                status="pending"
             )
+
             db.add(recommendation)
+
+            # Keep the in-memory history current during this request.
+            recommendations_by_inventory.setdefault(
+                item.id, []
+            ).insert(0, recommendation)
 
         rows.append({
             "recommendation_id": recommendation.id,
@@ -639,62 +809,49 @@ def get_reorder_recommendations(
             "expected_stockout_date": risk["expected_stockout_date"],
             "pack_size": pack_size,
             "confidence_level": risk["confidence_level"],
-            "reason": risk["reason"] + f" Reorder quantity includes {risk['safety_stock']:.2f} units of safety stock.",
+            "reason": (
+                risk["reason"]
+                + f" Reorder quantity includes "
+                + f"{risk['safety_stock']:.2f} units of safety stock."
+            ),
             "status": recommendation.status,
-            "decision": recommendation.status if recommendation.status != "pending" else None,
+            "decision": (
+                recommendation.status
+                if recommendation.status != "pending"
+                else None
+            ),
             "note": recommendation.decision_note,
             "is_assumed": risk["is_assumed"]
         })
 
     db.commit()
+
     if store_nbr is not None:
-        rows = [row for row in rows if row["store_nbr"] == store_nbr]
+        rows = [
+            row for row in rows
+            if row["store_nbr"] == store_nbr
+        ]
+
     if family:
-        rows = [row for row in rows if row["family"] == family]
+        rows = [
+            row for row in rows
+            if row["family"] == family
+        ]
+
     if status:
-        rows = [row for row in rows if row["status"] == status]
-    return paginate_rows(rows, {"page": page, "page_size": page_size, "sort_by": sort_by or "reorder_date", "sort_dir": sort_dir, "search": search})
+        rows = [
+            row for row in rows
+            if row["status"] == status
+        ]
 
+    return paginate_rows(
+        rows,
+        {
+            **pagination,
+            "sort_by": sort_by or "reorder_date"
+        }
+    )
 
-class DecisionBody(BaseModel):
-    decision: str
-    note: str = ""
-
-
-@router.post("/reorder/{recommendation_id}/decision")
-def decide_reorder(
-    recommendation_id: str,
-    body: DecisionBody,
-    user: User = Depends(current_user),
-    db: Session = Depends(get_db)
-):
-    decision = body.decision.strip().lower()
-
-    if decision not in ("approved", "rejected"):
-        fail(422, "Decision must be approved or rejected.")
-    if user.role not in ("owner", "manager"):
-        fail(403, "Your role cannot decide reorder recommendations.")
-
-    recommendation = db.query(ReorderRecommendation).filter(
-        ReorderRecommendation.id == recommendation_id,
-        ReorderRecommendation.business_id == user.business_id
-    ).first()
-
-    if not recommendation:
-        fail(404, "Reorder recommendation not found.")
-    if recommendation.status != "pending":
-        fail(409, "This reorder recommendation has already been decided.")
-
-    recommendation.status = decision
-    recommendation.decision_note = body.note
-    db.commit()
-
-    return {
-        "status": decision,
-        "recommendation_id": recommendation.id,
-        "decision": decision,
-        "note": recommendation.decision_note
-    }
 
 
 # ============================================================

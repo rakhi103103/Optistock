@@ -5,7 +5,7 @@ import { LoadingState, ErrorState } from '../components/States.jsx';
 import { addDays } from '../utils/dates.js';
 
 const AppDataContext = createContext(null);
-const WORKFLOW_KEY = 'optistock.uploadWorkflow.v1';
+const WORKFLOW_KEY = 'optistock.uploadWorkflow.v2';
 const DEFAULT_ASSUMPTIONS = {
   currency_code: 'INR', currency_symbol: '₹', default_lead_time_days: 7,
   safety_stock_days: 2, target_margin_pct: 25, maximum_price_change_pct: 10,

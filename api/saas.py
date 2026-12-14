@@ -205,9 +205,7 @@ with engine.begin() as connection:
             "ALTER TABLE inventory ADD COLUMN pack_size FLOAT"
         )
     if "minimum_order_quantity" not in inventory_columns:
-        connection.exec_driver_sql(
-            "ALTER TABLE inventory ADD COLUMN minimum_order_quantity FLOAT"
-        )
+        connection.exec_driver_sql("ALTER TABLE inventory ADD COLUMN minimum_order_quantity FLOAT")
     if "supplier_name" not in inventory_columns:
         connection.exec_driver_sql(
             "ALTER TABLE inventory ADD COLUMN supplier_name VARCHAR(150)"
@@ -863,11 +861,6 @@ def sync_inventory_snapshot(db, user, mapped, source_name="uploaded inventory sn
             if pack <= 0:
                 fail(422, "pack_size must be greater than zero.")
             item.pack_size = pack
-        if "minimum_order_quantity" in stock_data.columns and pd.notna(row.get("minimum_order_quantity")):
-            minimum = float(row["minimum_order_quantity"])
-            if minimum <= 0:
-                fail(422, "minimum_order_quantity must be greater than zero.")
-            item.minimum_order_quantity = minimum
         if "supplier_name" in stock_data.columns and pd.notna(row.get("supplier_name")):
             item.supplier_name = str(row["supplier_name"]).strip()[:150]
 
@@ -3054,8 +3047,8 @@ def save_inventory(
             store_nbr=body.store_nbr,
             family=body.family,
             current_stock=body.current_stock,
-            unit_cost=body.unit_cost,
-            selling_price=body.selling_price,
+            unit_cost=body.unit_cost or 0,
+            selling_price=body.selling_price or 0,
             lead_time_days=body.lead_time_days,
             pack_size=body.pack_size,
             supplier_name=body.supplier_name.strip() if body.supplier_name else None

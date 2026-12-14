@@ -41,43 +41,78 @@ def _read_table(upload) -> tuple[pd.DataFrame, dict[str, Any]]:
     return frame, _read_sidecar(upload)
 
 
-def _semantic_columns(frame: pd.DataFrame, sidecar: dict[str, Any], file_name: str = "") -> dict[str, str]:
-    """Resolve business meanings from reviewed mappings, then full-value profiling.
 
-    Source headers are hints, not a schema contract. When a reviewed sidecar
-    does not contain a usable meaning, the same value/type/context profiler
-    used by discovery is applied to the complete uploaded table.
+def _semantic_columns(
+    frame: pd.DataFrame,
+    sidecar: dict[str, Any],
+    file_name: str = "",
+) -> dict[str, str]:
+    """Resolve explicit reviewed mappings first, then reviewed meanings,
+    then infer only fields that remain unmapped.
     """
     result: dict[str, str] = {}
-    for column in (sidecar.get("column_meanings") or {}).values():
-        if not isinstance(column, dict):
-            continue
-        meaning = column.get("meaning")
-        name = column.get("column_name")
-        if meaning and name in frame.columns and meaning not in result:
-            result[meaning] = name
 
-    # Fill gaps using data evidence, not a fixed list of expected headers.
+    # 1. Explicit business-field mappings have highest priority.
+    # These are the exact fields the user selected in the upload interface.
+    for meaning, item in (sidecar.get("mapping") or {}).items():
+        if not isinstance(item, dict):
+            continue
+
+        name = item.get("column_name")
+        if name in frame.columns:
+            result[str(meaning)] = str(name)
+
+    # 2. Use reviewed column meanings for fields not explicitly mapped.
+    for item in (sidecar.get("column_meanings") or {}).values():
+        if not isinstance(item, dict):
+            continue
+
+        meaning = item.get("meaning")
+        name = item.get("column_name")
+
+        if (
+            meaning
+            and name in frame.columns
+            and meaning not in result
+        ):
+            result[str(meaning)] = str(name)
+
+    # 3. Infer only missing meanings from complete-column profiling.
     try:
         from api.data_discovery import inspect_dataframe
-        profile = inspect_dataframe(frame, file_name or str(sidecar.get("file_name") or "uploaded data"))
+
+        profile = inspect_dataframe(
+            frame,
+            file_name or str(sidecar.get("file_name") or "uploaded data"),
+        )
+
         for column in profile.get("columns", []):
             candidates = column.get("candidate_meanings") or []
             if not candidates:
                 continue
+
             best = candidates[0]
-            second = candidates[1]["confidence"] if len(candidates) > 1 else 0.0
+            second = (
+                candidates[1]["confidence"]
+                if len(candidates) > 1 else 0.0
+            )
+
             meaning = best.get("field")
             name = column.get("column_name")
-            # Avoid auto-assigning a weak/tied interpretation. Keep explicit
-            # reviewed mappings, and only fill concepts not already supplied.
-            if (meaning and name in frame.columns and meaning not in result
-                    and best.get("confidence", 0) >= 0.58
-                    and best.get("confidence", 0) - second >= 0.08):
+
+            if (
+                meaning
+                and name in frame.columns
+                and meaning not in result
+                and best.get("confidence", 0) >= 0.58
+                and best.get("confidence", 0) - second >= 0.08
+            ):
                 result[meaning] = name
+
     except Exception:
-        # Discovery diagnostics must not hide the actual integration error.
+        # Preserve reviewed mappings even if optional profiling fails.
         pass
+
     return result
 
 
@@ -326,6 +361,22 @@ def _candidate_keys(candidate: dict[str, Any], left_name: str, right_name: str):
     return [p.get("right_column") for p in parts], [p.get("left_column") for p in parts]
 
 
+def _composite_key_series(frame: pd.DataFrame, keys: list[str]) -> pd.Series:
+    """Build a collision-safe identity from every component of a reviewed key."""
+    if not keys or any(key not in frame.columns for key in keys):
+        raise ValueError("A reviewed composite key references a missing source column.")
+    parts = []
+    missing = pd.Series(False, index=frame.index)
+    for key in keys:
+        values = frame[key].astype("string").str.normalize("NFKC").str.strip().str.casefold()
+        missing |= values.isna() | values.eq("")
+        parts.append(values.fillna("").map(lambda value: f"{len(value)}:{value}"))
+    result = parts[0]
+    for part in parts[1:]:
+        result = result + "|" + part
+    return result.mask(missing)
+
+
 def _safe_merge(
     left: pd.DataFrame,
     right: pd.DataFrame,
@@ -372,9 +423,23 @@ def _safe_merge(
         r = r.rename(columns=right_column_renames)
         right_keys = [right_column_renames.get(key, key) for key in right_keys]
 
-    l = l.dropna(subset=left_keys)
-    r = r.dropna(subset=right_keys)
+    # Coverage denominator must include rows with missing foreign keys.
     before = len(l)
+    left_missing = l[left_keys].isna().any(axis=1)
+    right_missing = r[right_keys].isna().any(axis=1)
+    for key in left_keys:
+        left_missing |= l[key].astype("string").str.strip().eq("")
+    for key in right_keys:
+        right_missing |= r[key].astype("string").str.strip().eq("")
+    if how == "left" and left_missing.any():
+        token = uuid.uuid4().hex
+        for row_number, index in enumerate(l.index[left_missing]):
+            sentinel = f"__optistock_null_{token}_{row_number}__"
+            for key in left_keys:
+                l.at[index, key] = sentinel
+    else:
+        l = l.loc[~left_missing].copy()
+    r = r.loc[~right_missing].copy()
     try:
         merged = l.merge(r, left_on=left_keys, right_on=right_keys, how=how, validate=validate, indicator="__join_match")
     except pd.errors.MergeError as exc:
@@ -388,8 +453,8 @@ def _safe_merge(
         raise ValueError(
             f"The approved {label} relationship matched only {coverage:.1%} "
             f"of source rows ({matched_rows} of {before}). {unmatched_rows} "
-            "rows would be lost, so sales integration was stopped. Review the "
-            "approved key columns and correct the source records."
+            "rows have missing or unmatched keys, so integration was stopped. "
+            "Review the approved key columns and correct the source records."
         )
     merged = merged.drop(columns=["__join_match"])
     return merged, {"left_rows": before, "right_rows": len(r), "matched_rows": matched_rows, "unmatched_left_rows": unmatched_rows, "right_column_renames": right_column_renames}
@@ -448,49 +513,195 @@ def integrate_approved_dataset(db, user, batch, uploads) -> dict[str, Any] | Non
     lines_raw, lines_sidecar = _read_table(lines_upload)
     products_raw, products_sidecar = _read_table(products_upload)
 
+    
     order_candidate = _approved_candidate(
-        review, orders_upload.file_name, lines_upload.file_name, "order_id",
-        orders_sidecar, lines_sidecar,
+        review,
+        orders_upload.file_name,
+        lines_upload.file_name,
+        "order_id",
+        orders_sidecar,
+        lines_sidecar,
     )
+
     product_candidate = _approved_candidate(
-        review, lines_upload.file_name, products_upload.file_name, "product_id",
-        lines_sidecar, products_sidecar,
+        review,
+        lines_upload.file_name,
+        products_upload.file_name,
+        "product_id",
+        lines_sidecar,
+        products_sidecar,
     )
-    if not order_candidate or not product_candidate:
-        missing = []
-        if not order_candidate:
-            missing.append("orders-to-sales-line-items")
-        if not product_candidate:
-            missing.append("sales-line-items-to-products")
-        raise ValueError(
-            "The uploaded sales tables were found, but their approved relationships could not be matched "
-            "to the uploaded filenames/semantic keys: " + ", ".join(missing) + ". "
-            "Re-open relationship review and approve the matching identifier links."
+
+    orders_map = _semantic_columns(
+        orders_raw, orders_sidecar, orders_upload.file_name
+    )
+    lines_map = _semantic_columns(
+        lines_raw, lines_sidecar, lines_upload.file_name
+    )
+    products_map = _semantic_columns(
+        products_raw, products_sidecar, products_upload.file_name
+    )
+
+    # Recover a missing product relationship only when the reviewed
+    # semantic fields and complete source values prove a safe many-to-one link.
+    if product_candidate is None:
+        line_product_col = _pick(lines_map, "product_id")
+        master_product_col = _pick(products_map, "product_id")
+
+        if not line_product_col or not master_product_col:
+            raise ValueError(
+                "Cannot safely connect sales lines to the product catalogue: "
+                "a reviewed product identifier is missing from one of the files."
+            )
+
+        line_values = (
+            lines_raw[line_product_col]
+            .astype("string")
+            .str.strip()
+            .str.casefold()
+        )
+        master_values = (
+            products_raw[master_product_col]
+            .astype("string")
+            .str.strip()
+            .str.casefold()
         )
 
-    orders_map = _semantic_columns(orders_raw, orders_sidecar, orders_upload.file_name)
-    lines_map = _semantic_columns(lines_raw, lines_sidecar, lines_upload.file_name)
-    products_map = _semantic_columns(products_raw, products_sidecar, products_upload.file_name)
+        line_valid = line_values.notna() & line_values.ne("")
+        master_valid = master_values.notna() & master_values.ne("")
 
-    order_keys, line_order_keys = _candidate_keys(order_candidate, orders_upload.file_name, lines_upload.file_name)
-    line_product_keys, product_keys = _candidate_keys(product_candidate, lines_upload.file_name, products_upload.file_name)
+        line_keys = line_values[line_valid]
+        master_keys = master_values[master_valid]
+
+        if line_keys.empty or master_keys.empty:
+            raise ValueError(
+                "Product relationship validation failed: product identifiers are empty."
+            )
+
+        if master_keys.duplicated().any():
+            raise ValueError(
+                "Product relationship validation failed: the product catalogue "
+                "contains duplicate product identifiers. A safe many-to-one "
+                "join cannot be performed."
+            )
+
+        master_key_set = set(master_keys.tolist())
+        unmatched = sorted(set(line_keys.tolist()) - master_key_set)
+
+        if unmatched:
+            raise ValueError(
+                "Product relationship validation failed: "
+                f"{len(unmatched)} sales-line product identifiers do not exist "
+                "in the product catalogue. No join was performed."
+            )
+
+        product_candidate = {
+            "left_file": lines_upload.file_name,
+            "left_column": line_product_col,
+            "right_file": products_upload.file_name,
+            "right_column": master_product_col,
+            "join_type": "value_pattern",
+            "shared_identifier_meaning": "product_id",
+            "possible_cardinality": "many_to_one_possible",
+            "left_value_coverage": 1.0,
+            "right_value_coverage": (
+                len(master_key_set.intersection(set(line_keys.tolist())))
+                / len(master_key_set)
+            ),
+            "evidence": [
+                "Both files contain reviewed product identifier fields.",
+                "Every non-empty sales-line product identifier was checked.",
+                "Every sales-line product identifier exists in the product catalogue.",
+                "The product catalogue identifier is unique.",
+                "The relationship is safe for a many-to-one join."
+            ],
+            "status": "system_verified",
+            "warning": (
+                "Relationship recovered through complete-value validation "
+                "because the discovery candidate was missing."
+            ),
+        }
+
+    if not order_candidate:
+        raise ValueError(
+            "The orders-to-sales-line-items relationship is missing. "
+            "Re-open relationship review and approve the order identifier link."
+        )
+
+    order_keys, line_order_keys = _candidate_keys(
+        order_candidate,
+        orders_upload.file_name,
+        lines_upload.file_name,
+    )
+
+    line_product_keys, product_keys = _candidate_keys(
+        product_candidate,
+        lines_upload.file_name,
+        products_upload.file_name,
+    )
 
     orders = orders_raw.copy()
     lines = lines_raw.copy()
     products = products_raw.copy()
+    product_identity_col = "__optistock_product_identity"
+    # Keep the complete approved product key as the canonical internal ID.
+    # The first component remains available for source-specific supplier and
+    # ledger references, but it is never used alone to collapse products.
+    products[product_identity_col] = _composite_key_series(products, product_keys)
+    products_raw[product_identity_col] = _composite_key_series(products_raw, product_keys)
+    
     customer_stats = None
     customers_upload = one("customers")
+
     if customers_upload:
-        customer_candidate = _approved_candidate(review, orders_upload.file_name, customers_upload.file_name, "customer_id")
+        customer_candidate = _approved_candidate(
+            review,
+            orders_upload.file_name,
+            customers_upload.file_name,
+            "customer_id",
+        )
+
         if customer_candidate:
             customers_raw, _ = _read_table(customers_upload)
+
             order_customer_keys, customer_keys = _candidate_keys(
-                customer_candidate, orders_upload.file_name, customers_upload.file_name
+                customer_candidate,
+                orders_upload.file_name,
+                customers_upload.file_name,
             )
-            orders, customer_stats = _safe_merge(
-                orders, customers_raw, order_customer_keys, customer_keys,
-                "many_to_one", "orders-to-customers", how="left",
+
+            # Check the customer-side key after the same normalization
+            # used by _safe_merge. Never silently delete conflicting records.
+            customer_identity = _composite_key_series(
+                customers_raw, customer_keys
             )
+
+            valid_identity = customer_identity.dropna()
+            duplicate_mask = valid_identity.duplicated(keep=False)
+            duplicate_count = int(duplicate_mask.sum())
+
+            if duplicate_count:
+                # Customer enrichment is optional. Preserve all order rows
+                # and continue sales integration without customer attributes.
+                customer_stats = {
+                    "status": "skipped_duplicate_customer_keys",
+                    "duplicate_rows": duplicate_count,
+                    "reason": (
+                        "Customer identifiers are not unique after "
+                        "normalization. Customer enrichment was skipped "
+                        "to prevent order-row multiplication."
+                    ),
+                }
+            else:
+                orders, customer_stats = _safe_merge(
+                    orders,
+                    customers_raw,
+                    order_customer_keys,
+                    customer_keys,
+                    "many_to_one",
+                    "orders-to-customers",
+                    how="left",
+                )
 
     # Use reviewed semantic mappings for non-key business fields.
     order_date_col = _pick(orders_map, "transaction_date", "record_created_date", "reference_date")
@@ -557,6 +768,7 @@ def integrate_approved_dataset(db, user, batch, uploads) -> dict[str, Any] | Non
         "line-items-to-products", require_full_coverage=True,
     )
     product_renames = product_stats["right_column_renames"]
+    joined[product_identity_col] = _composite_key_series(joined, line_product_keys)
     joined_product_id_col = product_renames.get(product_id_col, product_id_col)
     joined_product_name_col = product_renames.get(product_name_col, product_name_col) if product_name_col else None
     joined_product_category_col = product_renames.get(product_category_col, product_category_col) if product_category_col else None
@@ -576,16 +788,28 @@ def integrate_approved_dataset(db, user, batch, uploads) -> dict[str, Any] | Non
         raise ValueError("The order date was not retained after joining the approved files.")
     date_values = pd.to_datetime(joined[date_col], errors="coerce")
     quantity_values = pd.to_numeric(joined[line_qty_col], errors="coerce")
-    product_family_by_id = _family_lookup(products, product_id_col, product_name_col)
+    product_family_by_id = _family_lookup(products, product_identity_col, product_name_col)
+    # Allow a one-column alias only when it maps to one family; ambiguous
+    # components in a composite identity are deliberately not resolved.
+    for component in product_keys:
+        if component not in products.columns:
+            continue
+        alias_frame = pd.DataFrame({
+            "alias": products[component].astype("string").str.normalize("NFKC").str.strip().str.casefold(),
+            "family": products[product_name_col if product_name_col else product_identity_col].astype("string").str.strip(),
+        }).dropna()
+        for alias, group in alias_frame.groupby("alias"):
+            families = group["family"].dropna().unique().tolist()
+            if len(families) == 1 and alias:
+                product_family_by_id.setdefault(str(alias), str(families[0]))
     use_product_name = bool(
         product_name_col and product_name_col in products.columns
-        and len(product_family_by_id) == len(products)
-        and len(set(product_family_by_id.values())) == len(product_family_by_id)
+        and len({str(x).strip() for x in products[product_name_col].dropna()}) == len(products)
     )
-    family_source = product_name_col if use_product_name and product_name_col else product_id_col
-    joined_family_source = joined_product_name_col if use_product_name and joined_product_name_col in joined.columns else joined_product_id_col
+    family_source = product_name_col if use_product_name and product_name_col else product_identity_col
+    joined_family_source = joined_product_name_col if use_product_name and joined_product_name_col in joined.columns else product_identity_col
     family_values = joined[joined_family_source].astype("string").str.strip()
-    product_ids_for_family = joined[joined_product_id_col].astype("string").str.strip()
+    product_ids_for_family = joined[product_identity_col].astype("string").str.strip()
     family_values = family_values.mask(family_values.isna() | family_values.eq(""), product_ids_for_family)
 
     single_location = bool(
@@ -649,7 +873,7 @@ def integrate_approved_dataset(db, user, batch, uploads) -> dict[str, Any] | Non
     # Inventory is sourced independently from the products snapshot, never inferred from sales.
     inventory_sync = {"synced": 0, "movements_recorded": 0, "message": "No current-stock column was mapped in the products file."}
     if stock_col:
-        stock_family_source = product_name_col if use_product_name and product_name_col else product_id_col
+        stock_family_source = product_name_col if use_product_name and product_name_col else product_identity_col
         stock = pd.DataFrame({
             "family": products[stock_family_source].astype("string").str.strip(),
             "current_stock": pd.to_numeric(products[stock_col], errors="coerce"),
@@ -728,7 +952,7 @@ def integrate_approved_dataset(db, user, batch, uploads) -> dict[str, Any] | Non
         stock_text = inventory_joined[inventory_stock_col].astype("string").str.strip()
         stock_values = _numeric_values(stock_text)
         stock_locations = _canonical_location_ids(inventory_joined[inventory_store_col])
-        product_ids = inventory_joined[inv_product_key_joined].astype("string").str.strip()
+        product_ids = inventory_joined[product_identity_col].astype("string").str.strip()
         stock_family = product_ids.map(lambda value: product_family_by_id.get(str(value).casefold(), pd.NA))
         product_column_renames = inventory_join_stats.get("right_column_renames", {})
         def inventory_or_product_value(inventory_meaning: str, product_meaning: str, numeric: bool = True):
@@ -948,7 +1172,7 @@ def integrate_approved_dataset(db, user, batch, uploads) -> dict[str, Any] | Non
                         )
                         for _, row in ps_full.iterrows():
                             supplier_pk = supplier_ids.get(str(row.get(ps_sid)).strip().casefold())
-                            product_pk = str(row.get(ps_pid)).strip()
+                            product_pk = str(row.get(product_identity_col) or row.get(ps_pid) or "").strip()
                             if not supplier_pk or not product_pk or product_pk.lower() == "nan":
                                 continue
                             supplier = db.query(Supplier).filter(
@@ -985,9 +1209,9 @@ def integrate_approved_dataset(db, user, batch, uploads) -> dict[str, Any] | Non
                     # Copy supplier/lead-time attributes to inventory only when
                     # a product has exactly one approved supplier relationship.
                     product_to_family = {
-                        str(product_row.get(product_id_col, "")).strip().casefold(): str(product_row.get(family_source, "")).strip()
+                        str(product_row.get(product_identity_col, "")).strip().casefold(): str(product_row.get(family_source, "")).strip()
                         for _, product_row in products.iterrows()
-                        if str(product_row.get(product_id_col, "")).strip().lower() != "nan"
+                        if str(product_row.get(product_identity_col, "")).strip().lower() != "nan"
                         and str(product_row.get(family_source, "")).strip().lower() != "nan"
                     }
                     inventory_items = db.query(Inventory).filter(
@@ -1191,19 +1415,37 @@ def integrate_approved_dataset(db, user, batch, uploads) -> dict[str, Any] | Non
                     if not restockable:
                         movement_sync["events_skipped"] += 1
                         continue
+                
                 if movement_upload:
-                    label = str(ledger_raw.iloc[position][movement_type_col]).strip().casefold() if movement_type_col else ""
+                    label = (
+                        str(ledger_raw.iloc[position][movement_type_col]).strip().casefold()
+                        if movement_type_col else ""
+                    )
                     compact = re.sub(r"[^a-z]", "", label)
-                    if any(token in compact for token in ("sale", "stockout", "transferout", "writeoff", "damage", "expiry")):
+
+                    if any(token in compact for token in (
+                        "sale", "stockout", "transferout", "writeoff", "damage", "expiry"
+                    )):
                         normalized_type = "stock_out"
-                    elif any(token in compact for token in ("purchase", "receipt", "stockin", "openingbalance", "customerreturn", "transferin")):
+
+                    elif any(token in compact for token in (
+                        "purchase", "receipt", "stockin", "openingbalance",
+                        "customerreturn", "transferin"
+                    )):
                         normalized_type = "stock_in"
+
                     elif "adjust" in compact or "cyclecount" in compact:
-                        normalized_type = "stock_in" if float(quantity) > 0 else "stock_out"
+                        normalized_type = (
+                            "stock_in" if float(quantity) > 0 else "stock_out"
+                        )
+
                     else:
-                        normalized_type = "stock_in" if float(quantity) > 0 else "stock_out"
+                        normalized_type = (
+                            "stock_in" if float(quantity) > 0 else "stock_out"
+                        )
                 else:
                     normalized_type = "stock_in"
+
                 inventory_item = inventory_lookup.get((int(store_number), str(family)))
                 if not inventory_item:
                     movement_sync["events_skipped"] += 1

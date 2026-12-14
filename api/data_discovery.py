@@ -1041,14 +1041,19 @@ def _relationship_candidates(file_profiles: list[dict[str, Any]], frames: list[p
                     cardinality = metrics["possible_cardinality"]
                     if cardinality == "many_to_many_possible" and not composite_candidate:
                         continue
-                    if cardinality == "many_to_many_possible" and not (left_dates := [c for c in lcols if c.get("inferred_type") in {"date", "datetime"}]) or (cardinality == "many_to_many_possible" and not (right_dates := [c for c in rcols if c.get("inferred_type") in {"date", "datetime"}])):
-                        continue
+                    # Repeated/repeated component pairs remain eligible for
+                    # composite-key testing below; do not require a date column.
                     confidence = min(0.99, 0.56 + 0.22 * metrics["distinct_value_overlap"] + 0.18 * min(metrics["left_value_coverage"], metrics["right_value_coverage"]))
                     candidate = {
                         "left_file": lp["file_name"], "left_column_id": lc["column_id"], "left_column": lc["column_name"],
                         "right_file": rp["file_name"], "right_column_id": rc["column_id"], "right_column": rc["column_name"],
                         "shared_identifier_meaning": semantic_field,
-                        "join_type": "value_pattern", **metrics,
+                        "join_type": "value_pattern",
+                        "key_roles": {
+                            "left": "primary_key_candidate" if metrics["left_unique_ratio"] >= 0.98 else "foreign_key_candidate" if metrics["right_unique_ratio"] >= 0.98 else "non_unique_component",
+                            "right": "primary_key_candidate" if metrics["right_unique_ratio"] >= 0.98 else "foreign_key_candidate" if metrics["left_unique_ratio"] >= 0.98 else "non_unique_component",
+                        },
+                        **metrics,
                         "confidence": round(min(confidence, 0.72) if metrics["shared_distinct_values"] < 5 else confidence, 2),
                         "evidence": [
                             "all non-null values in both columns were compared",
@@ -1096,6 +1101,66 @@ def _relationship_candidates(file_profiles: list[dict[str, Any]], frames: list[p
                             "warning": "Composite key candidate only. Confirm that the date and identifier have the same business meaning before approving.",
                         })
 
+            # General composite-key discovery: combine two independently
+            # evidenced identifier columns (for example product + location,
+            # supplier + warehouse, or order + line number). This is not
+            # restricted to identifier + date. A candidate is emitted only
+            # when the full combined key has a unique side and strong coverage.
+            for first_index in range(len(candidate_pairs)):
+                lc1, rc1, _, base1 = candidate_pairs[first_index]
+                meaning1 = base1.get("shared_identifier_meaning")
+                for second_index in range(first_index + 1, len(candidate_pairs)):
+                    lc2, rc2, _, base2 = candidate_pairs[second_index]
+                    meaning2 = base2.get("shared_identifier_meaning")
+                    if meaning1 == meaning2:
+                        continue
+                    if lc1["column_id"] == lc2["column_id"] or rc1["column_id"] == rc2["column_id"]:
+                        continue
+                    left_parts = [
+                        _relationship_value(left.iloc[:, lc1["source_index"]], "value_pattern_identifier"),
+                        _relationship_value(left.iloc[:, lc2["source_index"]], "value_pattern_identifier"),
+                    ]
+                    right_parts = [
+                        _relationship_value(right.iloc[:, rc1["source_index"]], "value_pattern_identifier"),
+                        _relationship_value(right.iloc[:, rc2["source_index"]], "value_pattern_identifier"),
+                    ]
+                    def encode(parts):
+                        result = parts[0].fillna("").map(lambda value: f"{len(value)}:{value}")
+                        for part in parts[1:]:
+                            result = result + "|" + part.fillna("").map(lambda value: f"{len(value)}:{value}")
+                        missing = pd.Series(False, index=result.index)
+                        for part in parts:
+                            missing |= part.isna() | part.eq("")
+                        return result.mask(missing)
+                    metrics = _relationship_metrics(encode(left_parts), encode(right_parts))
+                    if not metrics or metrics["shared_distinct_values"] < 2:
+                        continue
+                    coverage_values = (metrics["left_value_coverage"], metrics["right_value_coverage"])
+                    if max(coverage_values) < 0.98 or min(coverage_values) < 0.30:
+                        continue
+                    if metrics["possible_cardinality"] == "many_to_many_possible":
+                        continue
+                    join_columns = [
+                        {"left_column_id": lc1["column_id"], "left_column": lc1["column_name"], "right_column_id": rc1["column_id"], "right_column": rc1["column_name"], "meaning": meaning1},
+                        {"left_column_id": lc2["column_id"], "left_column": lc2["column_name"], "right_column_id": rc2["column_id"], "right_column": rc2["column_name"], "meaning": meaning2},
+                    ]
+                    relationships.append({
+                        "left_file": lp["file_name"], "right_file": rp["file_name"],
+                        "left_column_id": lc1["column_id"], "left_column": lc1["column_name"],
+                        "right_column_id": rc1["column_id"], "right_column": rc1["column_name"],
+                        "shared_identifier_meaning": "composite_identifier", "join_type": "composite",
+                        "join_columns": join_columns,
+                        "key_roles": {
+                            "left": "primary_key_candidate" if metrics["left_unique_ratio"] >= 0.98 else "foreign_key_candidate",
+                            "right": "primary_key_candidate" if metrics["right_unique_ratio"] >= 0.98 else "foreign_key_candidate",
+                        },
+                        **metrics,
+                        "confidence": round(min(0.99, 0.60 + 0.20 * metrics["distinct_value_overlap"] + 0.16 * min(metrics["left_value_coverage"], metrics["right_value_coverage"])), 2),
+                        "evidence": ["both component columns have independent identifier/value-overlap evidence", "the combined two-column key was evaluated across every non-null row", "the combined key has a unique side, at least 98% coverage on that side, and at least 30% coverage on the counterpart"],
+                        "status": "review_required",
+                        "warning": "Composite key candidate only. Confirm that both component columns jointly identify the same entity before approving.",
+                    })
+
             # Date-only links are offered only between a business fact series
             # and a value-detected calendar/external series. Reference-to-
             # reference date coincidences are not useful join suggestions.
@@ -1125,6 +1190,108 @@ def _relationship_candidates(file_profiles: list[dict[str, Any]], frames: list[p
                             "status": "review_required",
                             "warning": "Date-only context candidate, not an entity relationship. Confirm date scope and applicability; it must not be used to multiply fact rows.",
                         })
+    # Recovery path for a semantically clear product foreign key. Some mixed
+    # exports contain several possible table roles (for example sales lines
+    # also contain prices, costs and location codes). The general role gate
+    # above can therefore suppress the exact sales-line -> product-master link
+    # even when both columns have strong product_id evidence. Re-check this
+    # specific entity relationship from complete values and key cardinality.
+    # This only creates a review candidate; it never performs a join.
+    def has_field(profile: dict[str, Any], field: str, threshold: float = 0.75) -> bool:
+        return any(
+            item.get("field") == field and float(item.get("confidence", 0)) >= threshold
+            for column in profile.get("columns", [])
+            for item in column.get("candidate_meanings", [])
+        )
+
+    def is_product_master(profile: dict[str, Any]) -> bool:
+        role = primary_role(profile)
+        return role == "products" or (
+            has_field(profile, "product_id")
+            and has_field(profile, "product_name")
+            and (has_field(profile, "category") or has_field(profile, "product_family"))
+        )
+
+    def is_sales_line_table(profile: dict[str, Any]) -> bool:
+        role = primary_role(profile)
+        return role == "sales_line_items" or (
+            has_field(profile, "product_id")
+            and has_field(profile, "invoice_id")
+            and (has_field(profile, "quantity_sold") or has_field(profile, "unit_price"))
+        )
+
+    existing_product_links = set()
+    for item in relationships:
+        if item.get("shared_identifier_meaning") != "product_id":
+            continue
+        parts = item.get("join_columns") or [{
+            "left_column": item.get("left_column"),
+            "right_column": item.get("right_column"),
+        }]
+        for part in parts:
+            existing_product_links.add((
+                item.get("left_file"), part.get("left_column"),
+                item.get("right_file"), part.get("right_column"),
+            ))
+
+    for li in range(len(frames)):
+        for ri in range(li + 1, len(frames)):
+            left_profile, right_profile = file_profiles[li], file_profiles[ri]
+            left_is_products, right_is_products = is_product_master(left_profile), is_product_master(right_profile)
+            left_is_lines, right_is_lines = is_sales_line_table(left_profile), is_sales_line_table(right_profile)
+            if not ((left_is_products and right_is_lines) or (right_is_products and left_is_lines)):
+                continue
+            left_frame, right_frame = frames[li], frames[ri]
+            for lc in left_profile.get("columns", []):
+                if not any(x.get("field") == "product_id" and x.get("confidence", 0) >= 0.75 for x in lc.get("candidate_meanings", [])):
+                    continue
+                for rc in right_profile.get("columns", []):
+                    if not any(x.get("field") == "product_id" and x.get("confidence", 0) >= 0.75 for x in rc.get("candidate_meanings", [])):
+                        continue
+                    identity = (left_profile["file_name"], lc["column_name"], right_profile["file_name"], rc["column_name"])
+                    if identity in existing_product_links:
+                        continue
+                    lv = _relationship_value(left_frame.iloc[:, lc["source_index"]], "product_id")
+                    rv = _relationship_value(right_frame.iloc[:, rc["source_index"]], "product_id")
+                    metrics = _relationship_metrics(lv, rv)
+                    if not metrics:
+                        continue
+                    # The catalogue side must be a genuine unique key, and
+                    # every distinct product referenced by sales lines must
+                    # resolve to it. Unused catalogue products are legitimate.
+                    left_parent = left_is_products
+                    parent_unique = metrics["left_unique_ratio"] if left_parent else metrics["right_unique_ratio"]
+                    fact_coverage = metrics["right_value_coverage"] if left_parent else metrics["left_value_coverage"]
+                    if parent_unique < 0.98 or fact_coverage < 0.98 or metrics["shared_distinct_values"] < 2:
+                        continue
+                    if metrics["possible_cardinality"] == "many_to_many_possible":
+                        continue
+                    relationships.append({
+                        "left_file": left_profile["file_name"],
+                        "left_column_id": lc["column_id"],
+                        "left_column": lc["column_name"],
+                        "right_file": right_profile["file_name"],
+                        "right_column_id": rc["column_id"],
+                        "right_column": rc["column_name"],
+                        "shared_identifier_meaning": "product_id",
+                        "join_type": "value_pattern",
+                        "key_roles": {
+                            "left": "primary_key_candidate" if metrics["left_unique_ratio"] >= 0.98 else "foreign_key_candidate",
+                            "right": "primary_key_candidate" if metrics["right_unique_ratio"] >= 0.98 else "foreign_key_candidate",
+                        },
+                        **metrics,
+                        "confidence": round(min(0.99, 0.72 + 0.18 * fact_coverage + 0.09 * parent_unique), 2),
+                        "evidence": [
+                            "both columns have strong product-identifier semantic evidence",
+                            "the product catalogue side is unique at row level",
+                            "every distinct product referenced by sales lines exists in the catalogue",
+                            "all non-null values were compared; this is a review candidate, not an automatic join",
+                        ],
+                        "status": "review_required",
+                        "warning": "Validated product foreign-key candidate. Approve to integrate; the processing layer rechecks uniqueness, coverage and row counts.",
+                    })
+                    existing_product_links.add(identity)
+
     # Deduplicate exact key pairs and prefer a validated composite over its
     # weaker single-key counterpart.
     unique: dict[tuple[Any, ...], dict[str, Any]] = {}

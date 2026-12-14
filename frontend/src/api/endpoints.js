@@ -36,23 +36,30 @@ export function uploadFolder({ files, country_code, city }) {
 // Run the backend discovery route after all files in the dataset are uploaded.
 // Backend route: POST /upload/dataset/{dataset_id}/discover
 export const discoverDataset = (datasetId) =>
-  request('POST', `/upload/dataset/${id(datasetId)}/discover`, { timeoutMs: 600000 });
+  request('POST', `/upload/dataset/${id(datasetId)}/discover`, { timeoutMs: 180000 });
 
 export const reviewDataset = (datasetId) =>
   request('GET', `/upload/dataset/${id(datasetId)}`, { timeoutMs: 120000 });
+
+
 
 // Backend route: /map
 export const mapDatasetFiles = (datasetId) =>
   request('POST', `/upload/dataset/${id(datasetId)}/map`, { timeoutMs: 120000 });
 
 export const processDataset = (datasetId) =>
-  request('POST', `/upload/dataset/${id(datasetId)}/process`, { timeoutMs: 600000 });
+  request('POST', `/upload/dataset/${id(datasetId)}/process`, { timeoutMs: 120000 });
 
 export const confirmMapping = (body) => request('POST', '/upload/mapping', { body });
-
-// Confirm reviewed column mappings AND explicit relationship decisions.
 export const confirmDatasetMapping = (datasetId, body) =>
-  request('POST', `/upload/dataset/${id(datasetId)}/confirm`, { body, timeoutMs: 600000 });
+  request(
+    'POST',
+    `/upload/dataset/${id(datasetId)}/confirm`,
+    {
+      body,
+      timeoutMs: 180000,
+    }
+  );
 export const combineUploads = (upload_ids) => request('POST', '/upload/combine', { body: { upload_ids } });
 
 // Data

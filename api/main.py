@@ -272,7 +272,7 @@ def health():
 # 7. FILTERS ENDPOINT
 # ============================================================
 
-@app.get("/api/filters")
+@app.get("/api/demo/filters")
 def filters():
 
     if not LEGACY_DATA_AVAILABLE:
@@ -306,7 +306,7 @@ def filters():
 # 8. FORECAST ENDPOINT
 # ============================================================
 
-@app.get("/api/forecast")
+@app.get("/api/demo/forecast")
 def forecast(
     store_nbr: int = Query(...),
     family: str = Query(...),
@@ -443,7 +443,7 @@ def forecast(
 # 9. MODEL PERFORMANCE ENDPOINT
 # ============================================================
 
-@app.get("/api/performance")
+@app.get("/api/demo/performance")
 def performance(
     family: str | None = Query(None)
 ):
@@ -539,7 +539,7 @@ def performance(
 # 10. DASHBOARD SUMMARY
 # ============================================================
 
-@app.get("/api/dashboard")
+@app.get("/api/demo/dashboard")
 def dashboard():
     require_legacy_data()
     total_forecast = FUTURE["forecast_sales"].sum()
@@ -591,7 +591,7 @@ def dashboard():
 # 10A. DASHBOARD SUMMARY FOR FRONTEND
 # ============================================================
 
-@app.get("/api/dashboard/summary")
+@app.get("/api/demo/dashboard/summary")
 def dashboard_summary(
     store_nbr: int = Query(...),
     family: str = Query(...)
@@ -679,7 +679,7 @@ def dashboard_summary(
 # 11. INVENTORY RISK AND REORDER ANALYSIS
 # ============================================================
 
-@app.post("/api/inventory/analyze")
+@app.post("/api/demo/inventory/analyze")
 def analyze_inventory(request: InventoryRequest):
     require_legacy_data()
     results = []
@@ -826,7 +826,7 @@ def analyze_inventory(request: InventoryRequest):
 # 12. POSSIBLE DEAD-STOCK DETECTION
 # ============================================================
 
-@app.get("/api/inventory/dead-stock")
+@app.get("/api/demo/inventory/dead-stock")
 def dead_stock(
     zero_sales_days: int = Query(
         10,

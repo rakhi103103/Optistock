@@ -15,6 +15,16 @@ const ALLOWED_EXTENSIONS = new Set(['.csv', '.xlsx', '.xls', '.json', '.tsv']);
 const MAX_FILES = 50;
 const MAX_TOTAL_BYTES = 500 * 1024 * 1024;
 
+const RELATIONSHIP_DECISION_VERSION = 2;
+
+function defaultRelationshipDecisions(relationships, saved = {}, savedVersion = 0) {
+  if (!Array.isArray(relationships)) return {};
+  return Object.fromEntries(relationships.map((_, index) => [
+    index,
+    savedVersion === RELATIONSHIP_DECISION_VERSION && saved?.[index] === 'reject' ? 'reject' : 'approve',
+  ]));
+}
+
 function displayError(error) {
   if (error && typeof error.message === 'string' && error.status === undefined) return error.message;
   return errorMessage(error);
@@ -230,13 +240,19 @@ export default function UploadPage() {
   const [datasetId, setDatasetId] = useState(() => uploadWorkflow?.datasetId || '');
   const [discovery, setDiscovery] = useState(() => uploadWorkflow?.discovery || null);
   const [plans, setPlans] = useState(() => uploadWorkflow?.plans || {});
-  const [relationshipDecisions, setRelationshipDecisions] = useState(() => uploadWorkflow?.relationshipDecisions || {});
+  const [relationshipDecisions, setRelationshipDecisions] = useState(() => defaultRelationshipDecisions(
+    uploadWorkflow?.discovery?.relationships,
+    uploadWorkflow?.relationshipDecisions,
+    uploadWorkflow?.relationshipDecisionVersion,
+  ));
   const [confirmation, setConfirmation] = useState(() => uploadWorkflow?.confirmation || null);
   const [processing, setProcessing] = useState(() => uploadWorkflow?.processing || null);
 
   useEffect(() => {
     setUploadWorkflow({
-      datasetId, discovery, plans, relationshipDecisions, confirmation, processing,
+      datasetId, discovery, plans, relationshipDecisions,
+      relationshipDecisionVersion: RELATIONSHIP_DECISION_VERSION,
+      confirmation, processing,
       countryChoice, otherCountryCode, city,
     });
   }, [datasetId, discovery, plans, relationshipDecisions, confirmation, processing, countryChoice, otherCountryCode, city, setUploadWorkflow]);
@@ -356,7 +372,7 @@ export default function UploadPage() {
 
       setDiscovery(result);
       setPlans(nextPlans);
-      setRelationshipDecisions(Object.fromEntries((result.relationships || []).map((_, index) => [index, 'reject'])));
+      setRelationshipDecisions(defaultRelationshipDecisions(result.relationships));
       toast.success(`Inspected ${result.files.length} file${result.files.length === 1 ? '' : 's'}. Review the detected columns below.`);
     } catch (error) {
       setPageError(displayError(error));
@@ -430,7 +446,7 @@ export default function UploadPage() {
         }),
         relationship_decisions: (discovery.relationships || []).map((_, candidate_index) => ({
           candidate_index,
-          decision: relationshipDecisions[candidate_index] || 'reject',
+          decision: relationshipDecisions[candidate_index] || 'approve',
           reason: relationshipDecisions[candidate_index] === 'approve' ? 'Approved after reviewing the displayed key/value evidence.' : 'Not approved by the business user.',
         })),
       };
@@ -866,17 +882,23 @@ export default function UploadPage() {
           {(discovery.relationships || []).length > 0 && (
             <section className="card stack-16" aria-labelledby="relationships-title">
               <h2 id="relationships-title" className="section-title">Possible relationships between files</h2>
-              <p className="small muted">These are candidates only. OptiStock will not join the files automatically.</p>
+              <p className="small muted">Evidence-backed candidates are approved by default to avoid repetitive manual clicks. You can reject any candidate. Approval only permits the backend to validate the exact keys and cardinality; unsafe or row-multiplying joins are still blocked.</p>
               {discovery.relationships.map((relationship, index) => (
                 <div className="file-chip" key={`${relationship.left_file}-${relationship.right_file}-${index}`}>
                   <div className="stack-4" style={{ flex: 1 }}>
                     <strong>{relationship.left_file} · {relationship.left_column}</strong>
                     <span className="small muted">may match</span>
                     <strong>{relationship.right_file} · {relationship.right_column}</strong>
+                    {relationship.join_columns?.length > 1 && (
+                      <span className="small muted">Composite key: {relationship.join_columns.map((part) => `${part.left_column} ↔ ${part.right_column}`).join(' + ')}</span>
+                    )}
+                    {relationship.key_roles && (
+                      <span className="small muted">Key evidence: left {relationship.key_roles.left?.replaceAll('_', ' ')} · right {relationship.key_roles.right?.replaceAll('_', ' ')}</span>
+                    )}
                     <span className="small muted">{Math.round((relationship.distinct_value_overlap || 0) * 100)}% distinct-value overlap · {relationship.possible_cardinality || 'cardinality not determined'}</span>
                     <span className="small muted">{relationship.reason || relationship.evidence || 'Review key values, uniqueness and row coverage before approving.'}</span>
                     <label className="small" htmlFor={`relationship-${index}`}>Your decision</label>
-                    <select id={`relationship-${index}`} className="input" value={relationshipDecisions[index] || 'reject'} onChange={(event) => setRelationshipDecisions((current) => ({ ...current, [index]: event.target.value }))}>
+                    <select id={`relationship-${index}`} className="input" value={relationshipDecisions[index] || 'approve'} onChange={(event) => setRelationshipDecisions((current) => ({ ...current, [index]: event.target.value }))}>
                       <option value="reject">Reject — do not join these files</option>
                       <option value="approve">Approve — allow validation and integration</option>
                     </select>
