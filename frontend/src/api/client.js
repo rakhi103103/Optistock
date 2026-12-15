@@ -194,8 +194,12 @@ async function fetchRequest({ method, path, query, body, timeoutMs = 30000 }) {
 
 
 function connectionMessage(status) {
-  const reached = status ? ` (the address answered with HTTP ${status}, but not from OptiStock)` : '';
-  return `Cannot reach the OptiStock backend at ${API_BASE_URL}${reached}. Make sure the backend is running (uvicorn api.main:app --reload --port 8000) and check its terminal for a startup error. If you set VITE_API_BASE_URL in frontend/.env.local, check that it ends in /api.`;
+  const reached = status ? ` (it answered with HTTP ${status}, not from OptiStock)` : '';
+  const local = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/)/.test(API_BASE_URL);
+  if (local) {
+    return `Cannot reach the OptiStock backend at ${API_BASE_URL}${reached}. Make sure the backend is running (uvicorn api.main:app --reload --port 8000) and check its terminal for a startup error.`;
+  }
+  return `Cannot reach the OptiStock server at ${API_BASE_URL}${reached}. It may be starting up (free hosting sleeps when idle; try again in a minute), restarting, or not allowing this website. If it keeps failing, open ${API_BASE_URL}/health and check the server logs, and make sure OPTISTOCK_CORS_ORIGINS on the server includes ${typeof window !== 'undefined' ? window.location.origin : 'this website'}.`;
 }
 
 

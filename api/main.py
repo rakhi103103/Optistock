@@ -17,7 +17,16 @@ from api.business_metrics import router as business_metrics_router
 import api.forecast_service  # noqa: F401  (creates the forecast_runs table at startup)
 from src.forecasting.metrics import mae, wape
 
-settings.validate_runtime()
+# Unsafe production settings do not crash the server (a crashed server shows
+# nothing, which is hard to diagnose on a hosting platform). Instead every
+# route except the health check answers 503 with the list of problems, and the
+# health check shows them. The default development secret is therefore never
+# used to sign anything in production.
+CONFIG_PROBLEMS = settings.runtime_problems()
+if CONFIG_PROBLEMS:
+    print("OPTISTOCK CONFIGURATION PROBLEMS (API is blocked until fixed):")
+    for _problem in CONFIG_PROBLEMS:
+        print("  -", _problem)
 
 
 # ============================================================
@@ -31,12 +40,40 @@ app = FastAPI(
     redoc_url=None,
 )
 
+@app.middleware("http")
+async def block_when_misconfigured(request, call_next):
+    if CONFIG_PROBLEMS and request.method != "OPTIONS" and request.url.path not in ("/", "/api/health"):
+        return JSONResponse(
+            status_code=503,
+            content={
+                "error_code": "SERVER_MISCONFIGURED",
+                "message": "The server is not configured yet: " + " ".join(CONFIG_PROBLEMS),
+                "problems": CONFIG_PROBLEMS,
+            },
+        )
+    return await call_next(request)
+
+
+DEV_ORIGIN_REGEX = None if settings.IS_PRODUCTION else r"https?://(localhost|127\.0\.0\.1|\[::1\]|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+)(:\d+)?"
+
+
+def cors_headers_for(request) -> dict:
+    """CORS headers for answers produced outside the CORS middleware (500s)."""
+    import re
+
+    origin = (request.headers.get("origin") or "").rstrip("/")
+    if origin and (origin in settings.CORS_ORIGINS or (DEV_ORIGIN_REGEX and re.fullmatch(DEV_ORIGIN_REGEX, origin))):
+        return {"Access-Control-Allow-Origin": origin, "Vary": "Origin"}
+    return {}
+
+
+# Added after the guard so CORS headers also wrap its 503 answers.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.CORS_ORIGINS,
     # Local development: any localhost / 127.0.0.1 / LAN port may call the API,
     # so a Vite dev server on another port is not blocked. Never in production.
-    allow_origin_regex=None if settings.IS_PRODUCTION else r"https?://(localhost|127\.0\.0\.1|\[::1\]|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+)(:\d+)?",
+    allow_origin_regex=DEV_ORIGIN_REGEX,
     allow_credentials=False,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "Accept"],
@@ -279,12 +316,33 @@ def health():
     except Exception:
         database = "unavailable"
 
+    warnings = []
+    if settings.IS_SQLITE and settings.IS_PRODUCTION:
+        warnings.append(
+            "Using SQLite on this server's disk. On hosts with temporary disks (e.g. Render free) accounts and "
+            "uploads are lost on every restart; set DATABASE_URL to a PostgreSQL database to keep them."
+        )
+    if not settings.IS_PRODUCTION:
+        warnings.append(
+            "Running in development mode: only localhost frontends are allowed. On a server set OPTISTOCK_ENV=production, "
+            "OPTISTOCK_SECRET_KEY and OPTISTOCK_CORS_ORIGINS."
+        )
+
+    if CONFIG_PROBLEMS:
+        status = "misconfigured"
+    else:
+        status = "ok" if database == "ok" else "degraded"
+
     return {
-        "status": "ok" if database == "ok" else "degraded",
+        "status": status,
         "version": app.version,
         "environment": settings.ENVIRONMENT,
         "database": database,
         "database_engine": "sqlite" if settings.IS_SQLITE else "server",
+        "allowed_frontends": settings.CORS_ORIGINS,
+        "problems": CONFIG_PROBLEMS,
+        "warnings": warnings,
+        "recent_errors": RECENT_ERRORS[-10:],
         "legacy_demo_enabled": LEGACY_DATA_AVAILABLE,
     }
 
@@ -912,13 +970,33 @@ def root():
     return {"service": "OptiStock API", "health": "/api/health"}
 
 
+RECENT_ERRORS: list[dict] = []
+
+
 @app.exception_handler(Exception)
 async def unhandled_error(request, exc):
-    # Never leak stack traces or file paths to the browser.
-    print("Unhandled server error:", repr(exc))
+    # Full traceback goes to the server log; the browser gets only the request
+    # and the error type (no stack trace, file paths or data).
+    import traceback
+    from datetime import datetime, timezone
+
+    where = f"{request.method} {request.url.path}"
+    kind = type(exc).__name__
+    print(f"Unhandled server error in {where}: {kind}: {exc}")
+    traceback.print_exception(type(exc), exc, exc.__traceback__)
+    RECENT_ERRORS.append({
+        "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "request": where,
+        "error": kind,
+    })
+    del RECENT_ERRORS[:-10]
     return JSONResponse(
         status_code=500,
-        content={"error_code": "SERVER_ERROR", "message": "An unexpected server error occurred."},
+        headers=cors_headers_for(request),
+        content={
+            "error_code": "SERVER_ERROR",
+            "message": f"An unexpected server error occurred in {where} ({kind}). The full details are in the server log.",
+        },
     )
 
 

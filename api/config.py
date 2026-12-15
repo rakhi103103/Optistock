@@ -69,14 +69,22 @@ ENABLE_LEGACY_DEMO = _bool("OPTISTOCK_ENABLE_LEGACY_DEMO", False)
 MAX_FORECAST_PANEL_ROWS = _int("OPTISTOCK_MAX_FORECAST_ROWS", 3_000_000)
 
 
-def validate_runtime() -> None:
-    """Fail fast on configuration that is unsafe in production."""
+def runtime_problems() -> list[str]:
+    """Configuration that is unsafe in production (empty list = fine)."""
     problems = []
     if IS_PRODUCTION:
         if SECRET_KEY == _DEV_SECRET or len(SECRET_KEY) < 32:
             problems.append("OPTISTOCK_SECRET_KEY must be set to a random value of at least 32 characters.")
-        if any("localhost" in origin or "127.0.0.1" in origin for origin in CORS_ORIGINS) and not _bool("OPTISTOCK_ALLOW_LOCAL_CORS"):
-            problems.append("OPTISTOCK_CORS_ORIGINS still contains localhost; set it to the deployed frontend URL.")
+        if not CORS_ORIGINS:
+            problems.append("OPTISTOCK_CORS_ORIGINS is empty; set it to the deployed frontend URL, e.g. https://your-app.vercel.app.")
+        elif any("localhost" in origin or "127.0.0.1" in origin for origin in CORS_ORIGINS) and not _bool("OPTISTOCK_ALLOW_LOCAL_CORS"):
+            problems.append("OPTISTOCK_CORS_ORIGINS still contains localhost; set it to the deployed frontend URL, e.g. https://your-app.vercel.app.")
+    return problems
+
+
+def validate_runtime() -> None:
+    """Raise on unsafe production configuration (used by scripts and tests)."""
+    problems = runtime_problems()
     if problems:
         raise RuntimeError("Unsafe production configuration:\n- " + "\n- ".join(problems))
 

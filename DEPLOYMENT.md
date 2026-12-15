@@ -105,3 +105,21 @@ models), `*.db`, `*.joblib`, `.venv/`, `frontend/node_modules/`,
 Start production with an empty PostgreSQL database and upload the business
 files again. The local SQLite database stores absolute Windows file paths,
 which do not exist on the server.
+
+## Frontend on Vercel + backend on Render (manual setup)
+
+Render web service (backend), Settings:
+* Build command: `pip install -r requirements.txt`
+* Start command: `uvicorn api.main:app --host 0.0.0.0 --port $PORT`
+* Environment:
+  * `OPTISTOCK_ENV=production`
+  * `OPTISTOCK_SECRET_KEY=` 48+ random characters
+  * `OPTISTOCK_CORS_ORIGINS=https://<your-app>.vercel.app` (exact address, comma-separate several)
+  * `DATABASE_URL=` Internal URL of a Render PostgreSQL database (without it, accounts are lost on every restart of a free instance)
+  * `PYTHON_VERSION=3.13.1`
+
+Vercel project (frontend): Root Directory `frontend`, environment variable
+`VITE_API_BASE_URL=https://<your-api>.onrender.com/api`, then redeploy (the value is built in).
+
+Check: open `https://<your-api>.onrender.com/api/health`. `"status":"ok"` and your Vercel
+address in `allowed_frontends` means it is ready; otherwise `problems` lists what to set.

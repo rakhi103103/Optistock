@@ -41,9 +41,25 @@ TOKEN_MINUTES = settings.TOKEN_MINUTES
 
 engine = create_engine(
     DATABASE_URL,
-    connect_args={"check_same_thread": False} if settings.IS_SQLITE else {},
+    # SQLite: wait up to 30 s for a lock instead of failing with
+    # "database is locked" when several requests write at once (slow hosts).
+    connect_args={"check_same_thread": False, "timeout": 30} if settings.IS_SQLITE else {},
     pool_pre_ping=True,
 )
+
+if settings.IS_SQLITE:
+    from sqlalchemy import event as _sa_event
+
+    @_sa_event.listens_for(engine, "connect")
+    def _sqlite_pragmas(dbapi_connection, _record):
+        cursor = dbapi_connection.cursor()
+        try:
+            # WAL lets readers continue while one request writes.
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA busy_timeout=30000")
+            cursor.execute("PRAGMA foreign_keys=ON")
+        finally:
+            cursor.close()
 
 SessionLocal = sessionmaker(
     bind=engine,
