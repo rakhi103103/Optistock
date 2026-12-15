@@ -15,6 +15,7 @@ from api.discovery_routes import router as discovery_router
 from api.intelligence import router as intelligence_router
 from api.business_metrics import router as business_metrics_router
 import api.forecast_service  # noqa: F401  (creates the forecast_runs table at startup)
+import api.file_store as file_store  # stored_files table; keeps data files across restarts
 from src.forecasting.metrics import mae, wape
 
 # Unsafe production settings do not crash the server (a crashed server shows
@@ -24,9 +25,11 @@ from src.forecasting.metrics import mae, wape
 # used to sign anything in production.
 CONFIG_PROBLEMS = settings.runtime_problems()
 if CONFIG_PROBLEMS:
-    print("OPTISTOCK CONFIGURATION PROBLEMS (API is blocked until fixed):")
+    import sys as _sys
+
+    print("OPTISTOCK CONFIGURATION PROBLEMS (API is blocked until fixed):", file=_sys.stderr, flush=True)
     for _problem in CONFIG_PROBLEMS:
-        print("  -", _problem)
+        print("  -", _problem, file=_sys.stderr, flush=True)
 
 
 # ============================================================
@@ -52,6 +55,36 @@ async def block_when_misconfigured(request, call_next):
             },
         )
     return await call_next(request)
+
+
+def _business_id_from_request(request):
+    header = request.headers.get("authorization") or ""
+    if not header.lower().startswith("bearer "):
+        return None
+    try:
+        import jwt
+
+        payload = jwt.decode(header[7:].strip(), settings.SECRET_KEY, algorithms=["HS256"])
+        value = payload.get("business_id")
+        return str(value) if value else None
+    except Exception:
+        return None
+
+
+@app.middleware("http")
+async def keep_data_files(request, call_next):
+    """Restore a business's data files after a disk reset; store new ones after changes."""
+    if not file_store.ENABLED or request.method == "OPTIONS" or not request.url.path.startswith("/api/"):
+        return await call_next(request)
+    from starlette.concurrency import run_in_threadpool
+
+    business_id = _business_id_from_request(request)
+    if business_id:
+        await run_in_threadpool(file_store.restore_business_files, business_id)
+    response = await call_next(request)
+    if business_id and request.method in {"POST", "PUT", "PATCH", "DELETE"} and response.status_code < 400:
+        await run_in_threadpool(file_store.save_business_files, business_id)
+    return response
 
 
 DEV_ORIGIN_REGEX = None if settings.IS_PRODUCTION else r"https?://(localhost|127\.0\.0\.1|\[::1\]|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+)(:\d+)?"
@@ -343,6 +376,7 @@ def health():
         "problems": CONFIG_PROBLEMS,
         "warnings": warnings,
         "recent_errors": RECENT_ERRORS[-10:],
+        "data_files_kept_in_database": file_store.ENABLED,
         "legacy_demo_enabled": LEGACY_DATA_AVAILABLE,
     }
 
@@ -982,8 +1016,11 @@ async def unhandled_error(request, exc):
 
     where = f"{request.method} {request.url.path}"
     kind = type(exc).__name__
-    print(f"Unhandled server error in {where}: {kind}: {exc}")
-    traceback.print_exception(type(exc), exc, exc.__traceback__)
+    import sys
+
+    print(f"Unhandled server error in {where}: {kind}: {exc}", file=sys.stderr, flush=True)
+    traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
+    sys.stderr.flush()
     RECENT_ERRORS.append({
         "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "request": where,

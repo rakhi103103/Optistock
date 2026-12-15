@@ -123,3 +123,14 @@ Vercel project (frontend): Root Directory `frontend`, environment variable
 
 Check: open `https://<your-api>.onrender.com/api/health`. `"status":"ok"` and your Vercel
 address in `allowed_frontends` means it is ready; otherwise `problems` lists what to set.
+
+## Hosts with a temporary disk (Render free, Railway, Heroku-style)
+
+The disk is wiped on every deploy and restart. With `DATABASE_URL` pointing at
+PostgreSQL, OptiStock also keeps every uploaded and processed data file
+(gzip-compressed) in the `stored_files` table and writes them back after a
+restart, so dashboards keep working. Trained model files are rebuilt when
+needed. `/api/health` shows `"data_files_kept_in_database": true` when this is on
+(force it with `OPTISTOCK_STORE_FILES_IN_DB=true/false`).
+Uploads processed before this feature existed cannot be recovered: users are
+sent to the Upload page with an explanation and need to upload once more.

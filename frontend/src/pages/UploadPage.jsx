@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import PageHeader from '../components/PageHeader.jsx';
 import { SelectField, TextField, FormError } from '../components/Fields.jsx';
 import KpiCard from '../components/KpiCard.jsx';
@@ -226,6 +226,8 @@ export default function UploadPage() {
   const hasHistory = data_source === 'business_upload';
   const [appendHistory, setAppendHistory] = useState(() => new URLSearchParams(window.location.search).get('mode') === 'append');
   const toast = useToast();
+  const location = useLocation();
+  const routeNotice = location.state?.notice || null;
   const navigate = useNavigate();
   const fileInputRef = useRef(null);
   const folderInputRef = useRef(null);
@@ -520,6 +522,11 @@ export default function UploadPage() {
 
   return (
     <>
+      {routeNotice && (
+        <div className="banner banner-warning" role="status" style={{ marginBottom: 16 }}>
+          <span>{routeNotice}</span>
+        </div>
+      )}
       <PageHeader
         title="Upload and understand your business data"
         description="Upload the files your business already uses. OptiStock inspects every column, suggests what it means and asks you to confirm uncertain mappings before processing."

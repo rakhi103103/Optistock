@@ -1,6 +1,7 @@
 import json
 import io
 import os
+import sys
 import uuid
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
@@ -328,7 +329,7 @@ def ready_upload(db, user):
     Never fall back to an unprocessed source CSV.
     """
 
-    return (
+    candidates = (
         db.query(Upload)
         .join(
             DatasetBatch,
@@ -346,8 +347,32 @@ def ready_upload(db, user):
             DatasetBatch.created_at.desc(),
             Upload.created_at.desc()
         )
+        .limit(20)
+        .all()
+    )
+    # A record whose file is gone (server disk reset on a host with temporary
+    # storage) cannot be used; take the newest one whose file still exists.
+    for upload in candidates:
+        if upload.mapped_path and os.path.isfile(upload.mapped_path):
+            return upload
+    return None
+
+
+def processed_upload_files_missing(db, user) -> bool:
+    """True when the business has processed uploads but none of their files exist."""
+    exists = (
+        db.query(Upload.id)
+        .join(DatasetBatch, Upload.dataset_id == DatasetBatch.id)
+        .filter(
+            Upload.business_id == user.business_id,
+            DatasetBatch.status == "processed",
+            Upload.status == "ready",
+            Upload.file_role == "sales_history",
+            Upload.file_name == "Processed sales dataset",
+        )
         .first()
     )
+    return exists is not None and ready_upload(db, user) is None
 
 
 
@@ -357,10 +382,19 @@ def read_business_data(upload):
     if not upload or not upload.mapped_path:
         fail(404, "No validated business data found.")
 
+    if not os.path.isfile(upload.mapped_path):
+        fail(409, DATA_FILES_MISSING_MESSAGE)
     try:
         return pd.read_csv(upload.mapped_path)
-    except Exception:
+    except Exception as error:
+        print(f"Could not read business data file {upload.mapped_path}: {error!r}", file=sys.stderr, flush=True)
         fail(500, "Could not read business data.")
+
+
+DATA_FILES_MISSING_MESSAGE = (
+    "Your processed data files are no longer on the server (its disk was reset by a restart or "
+    "redeploy). Please upload your data again."
+)
 
 
 def read_supporting_files(db, sales_upload, user):
@@ -1134,6 +1168,8 @@ def me(
         Inventory.business_id == user.business_id
     ).count() > 0
     data["has_business_data"] = data["has_ready_upload"] or data["has_ready_inventory"]
+    data["data_files_missing"] = upload is None and processed_upload_files_missing(db, user)
+    data["data_files_missing_message"] = DATA_FILES_MISSING_MESSAGE if data["data_files_missing"] else None
 
     return {"user": data}
 

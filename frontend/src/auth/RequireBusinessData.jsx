@@ -10,6 +10,7 @@ export default function RequireBusinessData({ children }) {
   const [status, setStatus] = useState('checking');
   const [retry, setRetry] = useState(0);
   const [errorText, setErrorText] = useState('');
+  const [notice, setNotice] = useState(null);
 
   useEffect(() => {
     if (isUploadPage) {
@@ -30,6 +31,13 @@ export default function RequireBusinessData({ children }) {
           user?.has_ready_upload === true ||
           user?.has_ready_inventory === true;
 
+        if (user?.data_files_missing) {
+          // The server lost the files of the last processed upload (disk reset).
+          setNotice(user.data_files_missing_message || 'Your processed data is no longer on the server. Please upload it again.');
+          setStatus('missing');
+          return;
+        }
+        setNotice(null);
         setStatus(hasBusinessData ? 'allow' : 'missing');
       })
       .catch((error) => {
@@ -53,7 +61,7 @@ export default function RequireBusinessData({ children }) {
   }
 
   if (status === 'missing') {
-    return <Navigate to="/upload" replace />;
+    return <Navigate to="/upload" replace state={notice ? { notice } : undefined} />;
   }
 
   if (status === 'error') {

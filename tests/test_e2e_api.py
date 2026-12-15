@@ -519,3 +519,46 @@ def test_supermarket_two_years_ten_days_old():
     assert kpis["items_without_sales_history"] == 0 and kpis["stockout_risk_items"] > 0 and kpis["dead_stock_items"] > 0, kpis
     assert out["what_if_status"] == 200
     log(f"supermarket 10 days old: WAPE {perf['wape']}% vs {perf['baseline_wape']}%, 16-day {perf['period_wape']}% vs {perf['baseline_period_wape']}%")
+
+
+def test_data_files_survive_disk_reset_and_missing_files_are_handled():
+    """Hosting with a temporary disk: the database survives a restart, uploaded files do not."""
+    import shutil
+    import pandas as pd
+    import api.file_store as file_store
+    from api import config as settings
+    from tests.generate_supermarket import build
+
+    start = (pd.Timestamp.utcnow().tz_localize(None).normalize() - pd.Timedelta(days=200)).strftime("%Y-%m-%d")
+    end = (pd.Timestamp.utcnow().tz_localize(None).normalize() - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+    files = {name: frame for name, frame in build(end).items()}
+    files["sales_transactions.csv"] = files["sales_transactions.csv"][files["sales_transactions.csv"]["bill_date"] >= start]
+
+    # 1. Files kept in the database are restored after the disk is wiped.
+    original = file_store.ENABLED
+    file_store.ENABLED = True
+    try:
+        headers = register("diskreset@example.com", "DiskReset")
+        dataset_id, discovery = upload_dataset(headers, files)
+        confirmed, processed = confirm_and_process(headers, dataset_id, discovery)
+        assert processed is not None and processed.status_code == 200, processed and processed.text
+        business_id = client.get("/api/auth/me", headers=headers).json()["user"]["business_id"]
+        folder = Path(settings.UPLOAD_DIR) / business_id
+        assert folder.is_dir()
+        shutil.rmtree(folder)
+        file_store.forget_restored(business_id)
+        filters = client.get("/api/business/filters", headers=headers)
+        assert filters.status_code == 200 and filters.json()["source"] == "business_upload", filters.text
+        assert client.get("/api/business/forecast", headers=headers, params={"horizon": 14}).status_code == 200
+    finally:
+        file_store.ENABLED = original
+
+    # 2. Files lost without a database copy: no 500, the user is told to upload again.
+    shutil.rmtree(folder)
+    me = client.get("/api/auth/me", headers=headers).json()["user"]
+    assert me["data_files_missing"] is True and "upload your data again" in me["data_files_missing_message"]
+    filters = client.get("/api/business/filters", headers=headers)
+    assert filters.status_code == 200 and filters.json()["source"] != "business_upload"
+    for path in ["/api/business/dashboard", "/api/inventory/risk", "/api/alerts", "/api/reorder/recommendations"]:
+        assert client.get(path, headers=headers).status_code < 500, path
+    assert client.get("/api/health").json()["recent_errors"] == []
